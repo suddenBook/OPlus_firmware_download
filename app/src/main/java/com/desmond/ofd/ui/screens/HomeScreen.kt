@@ -2,10 +2,8 @@ package com.desmond.ofd.ui.screens
 
 import android.Manifest
 import android.app.Activity
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -50,6 +48,7 @@ import com.desmond.ofd.R
 import com.desmond.ofd.diag.render
 import com.desmond.ofd.device.DeviceProps
 import com.desmond.ofd.device.DeviceSnapshot
+import com.desmond.ofd.download.DownloadCoordinator
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -61,7 +60,6 @@ fun HomeScreen(modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
     val downloadStartedMessage = stringResource(R.string.download_started)
     val downloadInProgressMessage = stringResource(R.string.download_already_in_progress)
-    val savePermissionFailedMessage = stringResource(R.string.save_location_permission_failed)
     val copiedMessagePattern = stringResource(R.string.copied_to_clipboard, "%s")
     val downloadLinkFailedPattern = stringResource(R.string.download_link_failed, "%s")
     val copyUrlFailedMessage = stringResource(R.string.copy_url_failed)
@@ -76,13 +74,11 @@ fun HomeScreen(modifier: Modifier = Modifier) {
     ) { result ->
         val pendingDownload = vm.pendingDownload
         vm.pendingDownload = null
-        if (pendingDownload == null || result.resultCode != Activity.RESULT_OK) {
-            return@rememberLauncherForActivityResult
-        }
-        val uri = result.data?.data ?: return@rememberLauncherForActivityResult
-        val grantFlags = result.data?.flags ?: 0
-        if (!persistAndVerifySaveUri(ctx, uri, grantFlags)) {
-            scope.launch { snackbarHostState.showSnackbar(savePermissionFailedMessage) }
+        val uri = result.data?.data
+        if (result.resultCode != Activity.RESULT_OK || uri == null) return@rememberLauncherForActivityResult
+        if (pendingDownload == null) {
+            // The app was restarted while the dialog was open, and nobody knows what the document was for.
+            DownloadCoordinator.get(ctx).discardUnused(uri)
             return@rememberLauncherForActivityResult
         }
         scope.launch {
@@ -198,19 +194,6 @@ private fun createFirmwareDocumentIntent(displayName: String): Intent =
                 Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION,
         )
     }
-
-private fun persistAndVerifySaveUri(context: Context, uri: Uri, resultFlags: Int): Boolean {
-    val requiredFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
-        Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-    val takeFlags = resultFlags and requiredFlags
-    if (takeFlags != requiredFlags) return false
-
-    val resolver = context.applicationContext.contentResolver
-    return runCatching {
-        resolver.takePersistableUriPermission(uri, takeFlags)
-        resolver.openFileDescriptor(uri, "rw")?.use { } ?: error("No file descriptor")
-    }.isSuccess
-}
 
 @Composable
 private fun DetectedDeviceCard(

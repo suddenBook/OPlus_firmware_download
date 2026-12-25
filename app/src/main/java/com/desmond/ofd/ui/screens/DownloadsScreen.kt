@@ -18,8 +18,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -29,7 +31,9 @@ import com.desmond.ofd.download.DownloadCoordinator
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DownloadsScreen(modifier: Modifier = Modifier) {
-    val jobs by DownloadCoordinator.jobs.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val coordinator = remember { DownloadCoordinator.get(context) }
+    val jobs by coordinator.jobs.collectAsStateWithLifecycle()
     Scaffold(
         modifier = modifier,
         topBar = { CenterAlignedTopAppBar(title = { Text(stringResource(R.string.nav_downloads)) }) },
@@ -60,8 +64,10 @@ fun DownloadsScreen(modifier: Modifier = Modifier) {
                     key(job.id) {
                         DownloadProgressCard(
                             state = job.state,
-                            onCancel = { DownloadCoordinator.cancel(job.id) },
-                            onDismiss = { DownloadCoordinator.dismiss(job.id) },
+                            onCancel = { coordinator.cancel(job.id) },
+                            onContinue = { coordinator.resume(job.id) },
+                            onDismiss = { coordinator.dismiss(job.id) },
+                            onDeleteFile = { coordinator.deleteLeftover(job.id) },
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }

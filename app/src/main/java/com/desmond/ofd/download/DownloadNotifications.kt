@@ -20,9 +20,9 @@ object DownloadNotifications {
     const val CHANNEL_ID = "ofd_downloads"
     const val NOTIFICATION_ID = 0xD0F0
 
+    /** Also updates the name of an existing channel, which matters after a change of the app's language. */
     fun ensureChannel(context: Context) {
         val mgr = context.getSystemService(NotificationManager::class.java) ?: return
-        if (mgr.getNotificationChannel(CHANNEL_ID) != null) return
         val channel = NotificationChannel(
             CHANNEL_ID,
             context.getString(R.string.notification_channel_downloads),
@@ -35,8 +35,8 @@ object DownloadNotifications {
     }
 
     fun build(context: Context, jobs: Collection<DownloadCoordinator.DownloadJob>): Notification {
-        ensureChannel(context)
-        val (title, text, indeterminate, percent) = describe(context, jobs)
+        val states = jobs.map { it.state }
+        val (title, text, indeterminate, percent) = describe(context, states)
 
         val openIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
             ?: Intent()
@@ -47,15 +47,19 @@ object DownloadNotifications {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val anyActive = jobs.any { it.state is DownloadState.Active || it.state is DownloadState.Verifying }
+        val anyRunning = states.any { it.isRunning }
+        val anyWorking = states.any { it.isWorking }
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setSmallIcon(
+                if (anyWorking) android.R.drawable.stat_sys_download else android.R.drawable.stat_sys_download_done,
+            )
             .setContentTitle(title)
             .setContentText(text)
             .setOnlyAlertOnce(true)
-            .setOngoing(anyActive)
+            .setOngoing(anyRunning)
+            .setAutoCancel(!anyRunning)
             .setContentIntent(pi)
-        if (anyActive) builder.setProgress(100, percent, indeterminate)
+        if (anyWorking) builder.setProgress(100, percent, indeterminate)
         return builder.build()
     }
 
@@ -66,62 +70,71 @@ object DownloadNotifications {
         val percent: Int,
     )
 
-    private fun describe(
-        context: Context,
-        jobs: Collection<DownloadCoordinator.DownloadJob>,
-    ): Description {
-        val active = jobs.mapNotNull { it.state as? DownloadState.Active }
-        val verifying = jobs.mapNotNull { it.state as? DownloadState.Verifying }
-        val activeCount = active.size + verifying.size
-
+    private fun describe(context: Context, states: List<DownloadState>): Description {
+        val running = states.filter { it.isRunning }
+        val single = running.singleOrNull()
         return when {
-            jobs.isEmpty() -> Description(
+            states.isEmpty() -> Description(
                 context.getString(R.string.notification_firmware_download),
                 context.getString(R.string.notification_idle),
+                indeterminate = true,
+                percent = 0,
+            )
+            running.isEmpty() -> Description(
+                title = context.getString(R.string.notification_firmware_download),
+                text = context.getString(
+                    when {
+                        states.any { it is DownloadState.Paused } -> R.string.download_notification_open_app
+                        states.any { it is DownloadState.Failed } -> R.string.notification_some_failed
+                        else -> R.string.download_complete
+                    },
+                ),
+                indeterminate = false,
+                percent = 100,
+            )
+            // Nothing is moving, so say what the downloads are waiting for.
+            running.none { it.isWorking } -> Description(
+                title = (single as? DownloadState.Paused)?.params?.displayName
+                    ?: context.getString(R.string.notification_n_downloads, running.size),
+                text = context.getString(
+                    if (running.any { it is DownloadState.Paused && it.reason == PauseReason.MOBILE_DATA_ONLY }) {
+                        R.string.download_notification_mobile_data
+                    } else R.string.download_waiting_for_network,
+                ),
                 indeterminate = false,
                 percent = 0,
             )
-            activeCount == 0 -> {
-                // All downloads are in terminal state (Completed/Failed) waiting for dismissal.
-                val anyFailed = jobs.any { it.state is DownloadState.Failed }
-                val title = context.getString(R.string.notification_firmware_download)
-                val text = if (anyFailed) context.getString(R.string.notification_some_failed)
-                else context.getString(R.string.download_complete)
-                Description(title, text, indeterminate = false, percent = 100)
-            }
-            activeCount == 1 && verifying.isNotEmpty() -> {
-                val v = verifying.first()
-                Description(
-                    title = v.params.displayName,
-                    text = context.getString(R.string.computing_md5),
-                    indeterminate = true,
-                    percent = 0,
-                )
-            }
-            activeCount == 1 -> {
-                val a = active.first()
-                val pct = (a.progress * 100).toInt()
-                Description(
-                    title = a.params.displayName,
-                    text = "$pct%  •  ${formatBytesShort(a.bytesDownloaded)} / ${formatBytesShort(a.totalBytes)}  •  ${formatSpeed(a.speedBps)}",
-                    indeterminate = a.totalBytes <= 0,
-                    percent = pct,
-                )
-            }
+            single is DownloadState.Active -> transferring(
+                single.params.displayName, single.bytesDownloaded, single.totalBytes, single.speedBps,
+            )
+            running.none { it is DownloadState.Active } -> Description(
+                title = (single as? DownloadState.Verifying)?.params?.displayName
+                    ?: context.getString(R.string.notification_n_downloads, running.size),
+                text = context.getString(R.string.computing_md5),
+                indeterminate = single == null,
+                percent = ((single as? DownloadState.Verifying)?.progress ?: 0f).times(100).toInt(),
+            )
             else -> {
-                val totalBytes = active.sumOf { it.totalBytes.coerceAtLeast(0L) }
-                val downloaded = active.sumOf { it.bytesDownloaded }
-                val combinedSpeed = active.sumOf { it.speedBps }
-                val pct = if (totalBytes > 0)
-                    ((downloaded.toFloat() / totalBytes).coerceIn(0f, 1f) * 100).toInt() else 0
-                Description(
-                    title = context.getString(R.string.notification_n_downloads, activeCount),
-                    text = "$pct%  •  ${formatBytesShort(downloaded)} / ${formatBytesShort(totalBytes)}  •  ${formatSpeed(combinedSpeed)}",
-                    indeterminate = totalBytes <= 0,
-                    percent = pct,
+                val active = running.filterIsInstance<DownloadState.Active>()
+                transferring(
+                    title = context.getString(R.string.notification_n_downloads, running.size),
+                    downloaded = active.sumOf { it.bytesDownloaded },
+                    total = active.sumOf { it.totalBytes.coerceAtLeast(0L) },
+                    speedBps = active.sumOf { it.speedBps },
                 )
             }
         }
+    }
+
+    private fun transferring(title: String, downloaded: Long, total: Long, speedBps: Long): Description {
+        val percent = if (total > 0) ((downloaded.toFloat() / total).coerceIn(0f, 1f) * 100).toInt() else 0
+        return Description(
+            title = title,
+            text = listOf("$percent%", "${formatBytesShort(downloaded)} / ${formatBytesShort(total)}", formatSpeed(speedBps))
+                .filter(String::isNotEmpty).joinToString("  •  "),
+            indeterminate = total <= 0,
+            percent = percent,
+        )
     }
 
     private fun formatBytesShort(bytes: Long): String = when {

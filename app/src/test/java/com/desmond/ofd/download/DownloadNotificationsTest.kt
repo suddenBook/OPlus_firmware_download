@@ -1,0 +1,65 @@
+package com.desmond.ofd.download
+
+import android.app.Notification
+import android.content.Context
+import android.net.Uri
+import com.desmond.ofd.R
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [33])
+class DownloadNotificationsTest {
+    private val context: Context = RuntimeEnvironment.getApplication()
+
+    @Test fun shows_only_what_is_known() {
+        assertEquals("25%  •  1.00 GiB / 4.00 GiB", textFor(active(speed = 0)))
+        assertEquals("25%  •  1.00 GiB / 4.00 GiB  •  2.0 MB/s", textFor(active(speed = 2L shl 20)))
+        assertEquals("25%  •  2.00 GiB / 8.00 GiB  •  4.0 MB/s", textFor(active(speed = 2L shl 20), active(speed = 2L shl 20)))
+    }
+
+    @Test fun what_moves_comes_before_what_waits() {
+        val verifying = DownloadState.Verifying(PARAMS, 1L shl 30, 4L shl 30)
+        val waiting = DownloadState.Paused(PARAMS, 1, 4, PauseReason.NO_NETWORK)
+        assertEquals(context.getString(R.string.computing_md5), textFor(verifying, waiting))
+        assertEquals(context.getString(R.string.computing_md5), textFor(verifying, verifying))
+        assertEquals("25%  •  1.00 GiB / 4.00 GiB  •  2.0 MB/s", textFor(active(speed = 2L shl 20), waiting))
+        assertEquals(context.getString(R.string.download_waiting_for_network), textFor(waiting, waiting))
+    }
+
+    @Test fun the_user_is_asked_for_only_when_nothing_goes_on_by_itself() {
+        val stopped = DownloadState.Paused(PARAMS, 1, 4, PauseReason.TIME_LIMIT)
+        val completed = DownloadState.Completed(PARAMS, FileCheck.VERIFIED)
+        val failed = DownloadState.Failed(PARAMS, DownloadFailure.Unexpected(""))
+        assertEquals(context.getString(R.string.download_notification_open_app), textFor(completed, failed, stopped))
+        assertEquals(context.getString(R.string.notification_some_failed), textFor(completed, failed))
+        assertEquals(context.getString(R.string.download_complete), textFor(completed))
+    }
+
+    @Test fun the_tab_is_marked_when_something_depends_on_the_user() {
+        assertTrue(DownloadState.Leftover("a.zip", Uri.EMPTY).needsUser)
+        assertTrue(DownloadState.Failed(PARAMS, DownloadFailure.Unexpected("")).needsUser)
+        for (reason in PauseReason.entries) {
+            assertEquals(reason != PauseReason.NO_NETWORK, DownloadState.Paused(PARAMS, 1, 4, reason).needsUser)
+        }
+        assertFalse(active(speed = 1).needsUser)
+        assertFalse(DownloadState.Completed(PARAMS, FileCheck.VERIFIED).needsUser)
+    }
+
+    private fun active(speed: Long) = DownloadState.Active(PARAMS, 1L shl 30, 4L shl 30, speed)
+
+    private fun textFor(vararg states: DownloadState): String {
+        val jobs = states.mapIndexed { i, state -> DownloadCoordinator.DownloadJob("$i", state) }
+        return DownloadNotifications.build(context, jobs).extras.getCharSequence(Notification.EXTRA_TEXT).toString()
+    }
+
+    private companion object {
+        val PARAMS = DownloadParams("", Uri.EMPTY, "a.zip", 4L shl 30, null)
+    }
+}

@@ -21,6 +21,7 @@ import okio.Source
 import okio.Timeout
 import okio.buffer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.SocketTimeoutException
@@ -140,7 +141,7 @@ class FirmwareUrlProbeTest {
                 code = 206,
                 headers = mapOf(
                     "Content-Range" to "bytes 0-0/$TWO_GIB",
-                    "x-amz-meta-filemd5" to "abc123",
+                    "x-amz-meta-filemd5" to PLK110_MD5,
                 ),
             )
         }
@@ -150,8 +151,22 @@ class FirmwareUrlProbeTest {
         assertTrue(result is FirmwareUrlProbeResult.Success)
         result as FirmwareUrlProbeResult.Success
         assertEquals(TWO_GIB, result.totalSize)
-        assertEquals("abc123", result.md5)
+        assertEquals(PLK110_MD5, result.md5)
         assertEquals(FIRMWARE_USER_AGENT, userAgent)
+    }
+
+    @Test fun reads_the_checksum_header_of_every_region_and_only_a_real_checksum() = runBlocking {
+        suspend fun probe(header: String, value: String, expectedMd5: String? = null) = FirmwareUrlProbe(
+            clientReturning { response(it, 206, headers = mapOf("Content-Range" to "bytes 0-0/$TWO_GIB", header to value)) },
+        ).probe("https://example.com/firmware.zip", expectedMd5 = expectedMd5)
+
+        for (header in listOf("x-amz-meta-filemd5", "x-oss-meta-filemd5")) {
+            assertEquals(PLK110_MD5, (probe(header, " ${PLK110_MD5.uppercase()} ") as FirmwareUrlProbeResult.Success).md5)
+            assertEquals(LinkProblem.ChecksumMismatch, probe(header, "0".repeat(32), PLK110_MD5).problem())
+            // Neither side has to be a checksum just because it stands where one belongs.
+            assertNull((probe(header, "unknown", PLK110_MD5) as FirmwareUrlProbeResult.Success).md5)
+            assertEquals(PLK110_MD5, (probe(header, PLK110_MD5, "unknown") as FirmwareUrlProbeResult.Success).md5)
+        }
     }
 
     @Test fun rejects_a_content_range_too_small_for_a_full_package() = runBlocking {

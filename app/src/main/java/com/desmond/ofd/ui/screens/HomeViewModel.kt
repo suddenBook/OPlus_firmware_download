@@ -28,7 +28,6 @@ import com.desmond.ofd.device.SaleRegion
 import com.desmond.ofd.device.toDiagnostics
 import com.desmond.ofd.download.DownloadCoordinator
 import com.desmond.ofd.download.DownloadParams
-import com.desmond.ofd.download.DownloadUrlProvider
 import com.desmond.ofd.diag.BackendDiagnostics
 import com.desmond.ofd.diag.CheckDiagnostics
 import com.desmond.ofd.diag.DeviceDiagnostics
@@ -136,7 +135,7 @@ class HomeViewModel(
     private val mirrorClient: MirrorClient = MirrorClient(application),
     private val getSnapshot: () -> DeviceSnapshot = { DeviceProps.snapshot(useShellFallback = true) },
     private val enqueueDownload: (Application, DownloadParams) -> String? = { app, params ->
-        DownloadCoordinator.start(app, params)
+        DownloadCoordinator.get(app).start(params)
     },
 ) : AndroidViewModel(application) {
 
@@ -173,10 +172,10 @@ class HomeViewModel(
     }
 
     /**
-     * Start foreground work immediately after the picker returns. Token exchange and link
-     * verification run in that job, so leaving the activity during a slow request cannot turn
-     * the later service launch into a forbidden background start. Resolution errors appear on
-     * the download card with the original check's diagnostics.
+     * Start foreground work immediately after the picker returns. Checking the document and the link
+     * happens in that job, so leaving the activity during a slow request cannot turn the later
+     * service launch into a forbidden background start. Errors appear on the download card with the
+     * original check's diagnostics.
      */
     fun startDownload(
         targetUri: Uri,
@@ -184,9 +183,13 @@ class HomeViewModel(
         displayName: String,
         check: CheckDiagnostics? = (_state.value as? HomeUiState.Result)?.let(::checkDiagnostics),
     ): DownloadStart {
-        val provider = urlProviderFor(outcome.source)
         val params = DownloadParams(
-            urlProvider = provider,
+            sourceUrl = when (val source = outcome.source) {
+                is FirmwareSource.Direct -> source.url
+                is FirmwareSource.Gate -> source.gateUrl
+                is FirmwareSource.MirrorProxy ->
+                    return DownloadStart.Failed(getApplication<Application>().getString(R.string.mirror_error_no_link))
+            },
             targetUri = targetUri,
             displayName = displayName,
             expectedSize = outcome.sizeBytes,
@@ -238,7 +241,7 @@ class HomeViewModel(
      * simply returns its gate URL — the download engine performs the anti-leech hop, so each pass
      * through it produces a newly signed link.
      */
-    private fun urlProviderFor(source: FirmwareSource): DownloadUrlProvider = when (source) {
+    private fun urlProviderFor(source: FirmwareSource): suspend () -> String = when (source) {
         is FirmwareSource.Direct -> ({ source.url })
         is FirmwareSource.Gate -> ({ source.gateUrl })
         is FirmwareSource.MirrorProxy -> ({ resolveMirrorUrl(source) })

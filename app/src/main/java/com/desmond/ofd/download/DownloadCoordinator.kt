@@ -3,368 +3,473 @@ package com.desmond.ofd.download
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.provider.DocumentsContract
+import android.util.Log
+import androidx.annotation.VisibleForTesting
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.net.toUri
+import com.desmond.ofd.firmware.md5OrNull
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import okhttp3.ConnectionPool
-import okhttp3.Dispatcher
-import okhttp3.OkHttpClient
-import okhttp3.Protocol
-import java.io.FileOutputStream
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.io.IOException
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Singleton orchestrating concurrent downloads. Each call to [start] returns a unique id;
- * the user-visible state is exposed as [jobs] (a list of `DownloadJob` items) so the UI can
- * show one card per active download.
+ * Runs the downloads of the app and shows their state through [jobs], one entry per card.
  *
  * Concurrency rules:
- *  - Multiple distinct files may download concurrently, each with its own chunk pool.
- *  - A second download is rejected only when an active download already targets the same
- *    SAF Uri — that's the case where the original "permission denied" race appeared.
+ *  - Multiple distinct files may download concurrently, each with its own connections.
+ *  - A second download is refused while an unfinished one is for the same firmware or writes to the
+ *    same document.
  *
- * Per-download lifecycle: Active → Verifying → Completed/Failed. Cancelling moves the entry
- * to Idle which removes it from [jobs]; dismissing a terminal state also removes it.
+ * Every download alternates between waiting and passes of the [DownloadEngine]. A pass is stopped
+ * when the network is gone, when only mobile data is left for a download that began without it, or
+ * when Android ends the foreground service. The next pass continues with what is still missing. A
+ * complete file is then verified, which needs no network.
  */
-object DownloadCoordinator {
-
-    private const val MAX_MD5_RETRIES = 2
-    private const val MAX_NETWORK_RETRIES = 2
-
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val workerThreadId = AtomicInteger()
-    private val downloadDispatcher = Executors.newFixedThreadPool(DownloadEngine.MAX_CONCURRENT_CALLS) { runnable ->
-        Thread(runnable, "OFD-download-${workerThreadId.incrementAndGet()}").apply {
-            isDaemon = true
-        }
-    }.asCoroutineDispatcher()
-    private val dispatcher: Dispatcher = Dispatcher().apply {
-        // Bound global download concurrency. Extra downloads queue here instead of
-        // consuming app-wide IO resources or opening unlimited sockets.
-        maxRequests = DownloadEngine.MAX_CONCURRENT_CALLS
-        maxRequestsPerHost = DownloadEngine.MAX_CONCURRENT_CALLS
-    }
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .dispatcher(dispatcher)
-        // Force HTTP/1.1: under HTTP/2, all chunk requests multiplex over one TCP connection,
-        // sharing one congestion window. HTTP/1.1 gives one TCP per request — OPPO CDN throttles
-        // ~0.5 MiB/s per connection, so per-chunk parallelism scales aggregate throughput.
-        .protocols(listOf(Protocol.HTTP_1_1))
-        .connectionPool(ConnectionPool(DownloadEngine.MAX_CONCURRENT_CALLS * 2, 5, TimeUnit.MINUTES))
-        .connectTimeout(15, TimeUnit.SECONDS)
-        // In-task resume makes retries cheap, but Android can deprioritize background reads
-        // long enough that 30 s produces false stalls. Prefer fewer false retries here; truly
-        // dead connections still fail through the per-chunk stall counter and outer retries.
-        .readTimeout(120, TimeUnit.SECONDS)
-        .build()
-    private val engine = DownloadEngine(httpClient, downloadDispatcher)
-
+class DownloadCoordinator internal constructor(
+    /** Called when the first download needs it. */
+    createEngine: () -> DownloadEngine,
+    private val network: Flow<NetworkState>,
+    private val records: DownloadRecords,
+    private val targetFor: (Uri) -> DownloadTarget,
+    private val startService: () -> Unit,
+    /** Called when nothing is running any more and the user has seen it. */
+    private val hideNotification: () -> Unit = {},
+    /** How long to believe that a network is dead that Android has its doubts about. */
+    private val doubtfulNetworkRetryMs: Long = 5 * 60_000L,
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+) {
     data class DownloadJob(val id: String, val state: DownloadState)
 
+    private val engine by lazy(createEngine)
+    private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val _jobs = MutableStateFlow<Map<String, DownloadJob>>(emptyMap())
     val jobs: StateFlow<Map<String, DownloadJob>> = _jobs.asStateFlow()
 
-    private val coroutineJobs = ConcurrentHashMap<String, Job>()
-    private val activeParams = ConcurrentHashMap<String, DownloadParams>()
-    private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
-    private var appContext: Context? = null
+    /** The downloads that are not finished, by id. Guarded by this object. */
+    private val entries = mutableMapOf<String, Entry>()
+    /** What an earlier run of the app has noted. Read before this run notes anything. */
+    private val earlierRecords = scope.async { records.all() }
+
+    init {
+        // Each on its own, because a provider may take long to answer.
+        scope.launch { earlierRecords.await().forEach { launch { restore(it) } } }
+    }
+
+    private inner class Entry(val id: String, val request: DownloadParams) {
+        val target = targetFor(request.targetUri)
+        val md5 = md5OrNull(request.expectedMd5)
+        lateinit var work: Deferred<DownloadState>
+        @Volatile var transfer = newTransfer(started = false)
+
+        /** What the cards show. It has the real name of the document as soon as that is known. */
+        @Volatile var params = request
+
+        /** The document holds an incomplete file of an earlier download, which nobody wants to keep. */
+        @Volatile var replacesLeftover = false
+
+        /** Whether mobile data may be used. A download that begins there may, any other has to ask. */
+        val mobileDataAllowed = MutableStateFlow(false)
+
+        /** Why the download waits for the user. */
+        val stopped = MutableStateFlow<PauseReason?>(null)
+
+        /** Why the download waits for something else. */
+        @Volatile var obstacle: PauseReason? = null
+        @Volatile var connection = NetworkState(connected = false)
+        @Volatile var progress = DownloadProgress(0L, request.expectedSize)
+        @Volatile var bytesChecked: Long? = null
+        @Volatile var repeated = false
+
+        fun newTransfer(started: Boolean) = Transfer(started, onStart = { records.put(record(started = true)) })
+        fun record(started: Boolean) =
+            DownloadRecords.Record(id, params.targetUri.toString(), params.displayName, started || replacesLeftover)
+
+        /** Looks at the network, and returns what it lacks for this download. */
+        fun obstacleOn(network: NetworkState): PauseReason? {
+            connection = network
+            return when {
+                !network.connected -> PauseReason.NO_NETWORK
+                network.metered && !mobileDataAllowed.value -> PauseReason.MOBILE_DATA_ONLY
+                else -> null
+            }
+        }
+
+        fun state(): DownloadState {
+            val reason = stopped.value ?: obstacle
+            val checked = bytesChecked
+            val (_, total, speed, stalled) = progress
+            return when {
+                reason != null -> DownloadState.Paused(params, transfer.written, total, reason, repeated)
+                checked != null -> DownloadState.Verifying(params, checked, total)
+                else -> DownloadState.Active(params, transfer.written, total, speed, stalled, repeated)
+            }
+        }
+    }
 
     /**
-     * Schedule a new download. Returns the new id, or `null` when an existing active download
-     * is for the same firmware (matching MD5 when both provide it, otherwise matching
-     * `displayName + expectedSize`) or targets the same SAF Uri (race-safety net).
+     * Schedule a new download. Returns the new id, or `null` when an unfinished download is for the
+     * same firmware (matching MD5 when both provide it, otherwise matching
+     * `displayName + expectedSize`) or writes to the same document. The document created for a
+     * download that does not start is removed again.
      *
      * The signed download URL changes on every check, so URL-based dedup is useless — we key
      * on firmware identity instead.
      */
     @Synchronized
-    fun start(context: Context, params: DownloadParams): String? {
-        val collidingId = activeParams.entries.firstOrNull { (_, active) ->
-            sameFirmware(active, params) || active.targetUri == params.targetUri
+    fun start(params: DownloadParams): String? {
+        val documentInUse = entries.values.any { it.request.targetUri == params.targetUri }
+        // A cancelled download may need a while to end. It is in the way only of its own document.
+        if (documentInUse || entries.values.any { it.id in _jobs.value && sameFirmware(it.request, params) }) {
+            if (!documentInUse) discardUnused(params.targetUri)
+            return null
         }
-        if (collidingId != null) return null
-
-        val app = context.applicationContext
-        appContext = app
-        val id = UUID.randomUUID().toString()
-        cancelledIds.remove(id)
-        activeParams[id] = params
-        update(id, DownloadState.Active(params, 0L, params.expectedSize, 0L))
+        val entry = Entry(UUID.randomUUID().toString(), params)
+        entries[entry.id] = entry
+        // The new download takes over the document. Whatever older cards say about it no longer holds.
+        val outdated = _jobs.value.filterValues { it.state.describes(params.targetUri) }
+        _jobs.update { it - outdated.keys + (entry.id to DownloadJob(entry.id, entry.state())) }
         try {
-            startService(app)
+            startService()
         } catch (e: RuntimeException) {
-            activeParams.remove(id)
-            remove(id)
+            entries -= entry.id
+            _jobs.update { it - entry.id + outdated }
+            discardUnused(params.targetUri)
             throw e
         }
-
-        val job = scope.launch(start = CoroutineStart.LAZY) {
-            try {
-                runWithRetries(
-                    context = app,
-                    id = id,
-                    params = params,
-                    md5RetriesLeft = MAX_MD5_RETRIES,
-                    networkRetriesLeft = MAX_NETWORK_RETRIES,
-                )
-            } catch (e: CancellationException) {
-                deletePartialFile(app, params.targetUri)
-                remove(id)
-                throw e
-            } catch (t: Throwable) {
-                deletePartialFile(app, params.targetUri)
-                if (isActive) {
-                    update(
-                        id,
-                        DownloadState.Failed(
-                            params,
-                            formatThrowable("download coordinator", params.targetUri, t),
-                        ),
-                    )
-                }
-            } finally {
-                coroutineJobs.remove(id)
-                activeParams.remove(id)
-                cancelledIds.remove(id)
-            }
-        }
-        coroutineJobs[id] = job
-        job.start()
-        return id
+        entry.work = scope.async { run(entry) }
+        // Cleans up in a coroutine of its own, because a cancelled one may never get to run at all.
+        scope.launch { finish(entry) }
+        return entry.id
     }
 
-    /** Cancel an in-flight download by id. */
-    @Synchronized
+    /** Removes a document that was created for a download that never started. Any content it has is not ours. */
+    fun discardUnused(targetUri: Uri) {
+        scope.launch {
+            val target = targetFor(targetUri)
+            if (target.isEmpty()) target.delete()
+        }
+    }
+
+    /** Stops a download and deletes its file. */
     fun cancel(id: String) {
-        val job = coroutineJobs[id]
-        val params = activeParams[id] ?: activeParamsOf(_jobs.value[id]?.state)
-        android.util.Log.d("OFD-DL", "cancel id=${id.take(8)} jobActive=${job?.isActive}")
-        cancelledIds += id
-        engine.cancel(id)
-        job?.cancel(CancellationException("User cancelled"))
+        val entry = synchronized(this) { entries[id] } ?: return
         remove(id)
-        // Best-effort: if there are no other active downloads, evict idle pooled sockets
-        // so the OS network indicator clears quickly. Active calls were closed above.
-        if (coroutineJobs.entries.none { (otherId, otherJob) -> otherId != id && otherJob.isActive }) {
-            val _ = runCatching { httpClient.connectionPool.evictAll() }
+        entry.work.cancel()
+    }
+
+    /** Continues a paused download. If it was paused for its costs, this allows them. */
+    fun resume(id: String) {
+        val entry = synchronized(this) { entries[id] } ?: return
+        val paused = _jobs.value[id]?.state as? DownloadState.Paused ?: return
+        try {
+            startService()
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "cannot continue", e)
+            return
         }
-        if (job == null) {
-            params?.let { p -> appContext?.let { ctx -> deletePartialFile(ctx, p.targetUri) } }
-            activeParams.remove(id)
-            cancelledIds.remove(id)
+        if (paused.reason == PauseReason.MOBILE_DATA_ONLY) entry.mobileDataAllowed.value = true
+        entry.stopped.value = null
+        publish(entry)
+    }
+
+    /** Android no longer lets the downloads run. They keep their data and wait for the user. */
+    @Synchronized
+    fun pauseAll() {
+        entries.values.forEach {
+            it.stopped.value = PauseReason.TIME_LIMIT
+            publish(it)
         }
     }
 
-    /** Remove a terminal (Completed/Failed) entry from the visible list. */
+    /** Removes the card of a download that is over. */
     fun dismiss(id: String) {
-        val state = _jobs.value[id]?.state ?: return
-        if (state is DownloadState.Completed || state is DownloadState.Failed) {
-            remove(id)
+        when (_jobs.value[id]?.state) {
+            is DownloadState.Completed, is DownloadState.Failed, is DownloadState.Leftover -> {
+                remove(id)
+                scope.launch { records.remove(id) }
+            }
+            else -> Unit
         }
     }
 
-    private suspend fun runWithRetries(
-        context: Context,
-        id: String,
-        params: DownloadParams,
-        md5RetriesLeft: Int,
-        networkRetriesLeft: Int,
-    ) {
-        val outcome = engine.download(
-            downloadId = id,
-            urlProvider = params.urlProvider,
-            contentResolver = context.contentResolver,
-            targetUri = params.targetUri,
-            expectedSize = params.expectedSize,
-            expectedMd5 = params.expectedMd5,
-            onProgress = { bytes, total, bps ->
-                val effectiveTotal = if (total > 0) total else params.expectedSize
-                update(id, DownloadState.Active(params, bytes, effectiveTotal, bps))
-            },
-        )
+    /** Deletes the incomplete file that a card warns about. */
+    fun deleteLeftover(id: String) {
+        val leftover = _jobs.value[id]?.state as? DownloadState.Leftover ?: return
+        scope.launch {
+            if (targetFor(leftover.targetUri).delete()) dismiss(id)
+            else show(id, leftover.copy(deletionFailed = true))
+        }
+    }
+
+    private suspend fun run(entry: Entry): DownloadState {
+        earlierRecords.join()
+        entry.replacesLeftover = records.all().any { it.started && it.uri == entry.request.targetUri.toString() }
+        entry.target.secure()
+        entry.target.name()?.let { entry.params = entry.request.copy(displayName = it) }
+        records.put(entry.record(started = false))
+        entry.mobileDataAllowed.value = network.first().let { it.connected && it.metered }
+        while (true) {
+            val end = if (entry.transfer.complete) verify(entry) else transfer(entry)
+            if (end != null) return end
+        }
+    }
+
+    /** One pass of the engine, as soon as it may run. Returns the final state if there is nothing left to do or to try. */
+    private suspend fun transfer(entry: Entry): DownloadState? {
+        awaitNetwork(entry)
+        val blocked = combine(network, entry.mobileDataAllowed, entry.stopped) { state, _, stopped ->
+            stopped != null || entry.obstacleOn(state) != null
+        }
+        val before = entry.transfer.written
+        val outcome = runUnless(blocked) {
+            engine.download(
+                sourceUrl = entry.params.sourceUrl,
+                target = entry.target,
+                transfer = entry.transfer,
+                expectedSize = entry.params.expectedSize,
+                expectedMd5 = entry.md5,
+                giveUpAfterMs = {
+                    // A login page never delivers anything. A network that did deserves the full patience.
+                    val isTrusted = entry.connection.validated || entry.transfer.written > before
+                    if (isTrusted) DownloadEngine.GIVE_UP_AFTER_MS else DOUBTFUL_NETWORK_LIMIT_MS
+                },
+                onProgress = {
+                    entry.progress = it
+                    publish(entry)
+                },
+            )
+        }
         when (outcome) {
-            is DownloadEngine.DownloadOutcome.Success -> {
-                if (params.expectedMd5.isNullOrBlank()) {
-                    update(id, DownloadState.Completed(params, md5Matches = null))
-                    return
-                }
-                update(id, DownloadState.Verifying(params))
-                val computed = engine.computeMd5(context.contentResolver, params.targetUri)
-                val matches = computed != null && computed.equals(params.expectedMd5, ignoreCase = true)
-                if (matches) {
-                    update(id, DownloadState.Completed(params, md5Matches = true))
-                    return
-                }
-                if (md5RetriesLeft <= 0) {
-                    deletePartialFile(context, params.targetUri)
-                    update(
-                        id,
-                        DownloadState.Failed(
-                            params,
-                            "MD5 mismatch after $MAX_MD5_RETRIES retries (got ${computed ?: "null"}, expected ${params.expectedMd5})",
-                        ),
-                    )
-                    return
-                }
-                val resetError = resetPartialFile(context, params.targetUri, "reset before MD5 retry")
-                if (resetError != null) {
-                    update(
-                        id,
-                        DownloadState.Failed(
-                            params,
-                            "Could not reset target file before MD5 retry.\n" +
-                                resetError +
-                                "\nPrevious MD5 result: got ${computed ?: "null"}, expected ${params.expectedMd5}",
-                        ),
-                    )
-                    return
-                }
-                update(id, DownloadState.Active(params, 0L, params.expectedSize, 0L))
-                runWithRetries(context, id, params, md5RetriesLeft - 1, networkRetriesLeft)
-            }
-            is DownloadEngine.DownloadOutcome.IoError -> {
-                val active = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive == true
-                android.util.Log.d("OFD-DL", "IoError id=${id.take(8)} retriesLeft=$networkRetriesLeft isActive=$active")
-                if (!active) {
-                    throw CancellationException("Download cancelled")
-                }
-                if (networkRetriesLeft <= 0) {
-                    deletePartialFile(context, params.targetUri)
-                    update(id, DownloadState.Failed(params, "I/O after retries: ${outcome.message}"))
-                    return
-                }
-                val resetError = resetPartialFile(context, params.targetUri, "reset before I/O retry")
-                if (resetError != null) {
-                    update(
-                        id,
-                        DownloadState.Failed(
-                            params,
-                            "Could not reset target file before retry.\n" +
-                                resetError +
-                                "\nPrevious error:\n${outcome.message}",
-                        ),
-                    )
-                    return
-                }
-                val attempt = MAX_NETWORK_RETRIES - networkRetriesLeft + 1
-                delay(1000L * attempt) // 1 s, 2 s
-                update(id, DownloadState.Active(params, 0L, params.expectedSize, 0L))
-                runWithRetries(context, id, params, md5RetriesLeft, networkRetriesLeft - 1)
-            }
-            is DownloadEngine.DownloadOutcome.LinkRejected -> {
-                deletePartialFile(context, params.targetUri)
-                update(id, DownloadState.Failed(params, outcome.message))
-            }
-            is DownloadEngine.DownloadOutcome.HttpError -> {
-                // Refresh stale links and retry a missing CDN object through the shared resolver.
-                val transient = outcome.code in 500..599 ||
-                    outcome.code == 408 || outcome.code == 429 ||
-                    outcome.code == 401 || outcome.code == 403 || outcome.code == 404 || outcome.code == 410
-                val active = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive == true
-                if (!active) {
-                    throw CancellationException("Download cancelled")
-                }
-                if (transient && networkRetriesLeft > 0 && active) {
-                    val resetError = resetPartialFile(context, params.targetUri, "reset before HTTP retry")
-                    if (resetError != null) {
-                        update(
-                            id,
-                            DownloadState.Failed(
-                                params,
-                                "Could not reset target file before HTTP retry.\n" +
-                                    resetError +
-                                    "\nPrevious HTTP error: ${outcome.code} ${outcome.message}",
-                            ),
-                        )
-                        return
+            null, DownloadEngine.Outcome.Complete -> Unit
+            is DownloadEngine.Outcome.Failed -> return DownloadState.Failed(entry.params, outcome.failure)
+            is DownloadEngine.Outcome.Stalled -> {
+                // The state on which the engine's patience was based.
+                val connection = entry.connection
+                when {
+                    // Connected, but probably not to the internet. A change there is what the download waits for.
+                    // Where Android cannot tell, there may be none, so it also tries again now and then.
+                    !connection.validated -> {
+                        entry.obstacle = PauseReason.NO_NETWORK
+                        publish(entry)
+                        withTimeoutOrNull(doubtfulNetworkRetryMs) { network.first { it != connection } }
                     }
-                    val attempt = MAX_NETWORK_RETRIES - networkRetriesLeft + 1
-                    delay(2000L * attempt) // 2 s, 4 s
-                    update(id, DownloadState.Active(params, 0L, params.expectedSize, 0L))
-                    runWithRetries(context, id, params, md5RetriesLeft, networkRetriesLeft - 1)
-                } else {
-                    deletePartialFile(context, params.targetUri)
-                    update(id, DownloadState.Failed(params, "HTTP ${outcome.code}: ${outcome.message}"))
+                    entry.transfer.written > 0 -> entry.stopped.value = PauseReason.NO_DATA
+                    else -> return DownloadState.Failed(entry.params, DownloadFailure.NoData(outcome.detail))
                 }
+            }
+        }
+        return null
+    }
+
+    /** Compares the complete file with its checksum. Returns null when it has to be downloaded again, or was stopped. */
+    private suspend fun verify(entry: Entry): DownloadState? {
+        val expected = entry.md5 ?: entry.transfer.cdnMd5
+            ?: return DownloadState.Completed(entry.params, if (canRead(entry)) FileCheck.NO_CHECKSUM else FileCheck.UNREADABLE)
+        entry.stopped.first { it == null }
+        entry.obstacle = null
+        entry.bytesChecked = 0L
+        publish(entry)
+        val checksum = runUnless(entry.stopped.map { it != null }) { checksumOf(entry) }
+        entry.bytesChecked = null
+        return when {
+            checksum == null -> null
+            checksum.md5 == null -> DownloadState.Completed(entry.params, FileCheck.UNREADABLE)
+            checksum.md5 == expected -> DownloadState.Completed(entry.params, FileCheck.VERIFIED)
+            // A second copy is rarely better, so it gets one chance, and only where it costs nothing.
+            // Without a network it waits, and then asks before it uses mobile data.
+            entry.repeated || network.first().let { it.connected && it.metered } ->
+                DownloadState.Failed(entry.params, DownloadFailure.WrongChecksum(expected, checksum.md5))
+            else -> {
+                entry.repeated = true
+                entry.mobileDataAllowed.value = false
+                entry.progress = DownloadProgress(0L, entry.progress.totalBytes)
+                entry.transfer = entry.newTransfer(started = true)
+                null
             }
         }
     }
 
-    private fun update(id: String, state: DownloadState) {
-        if (id in cancelledIds) return
-        _jobs.update { current ->
-            current + (id to DownloadJob(id, state))
+    /** The data arrives through an open file, even after the user has deleted or moved it. */
+    private fun canRead(entry: Entry): Boolean = try {
+        entry.target.openForReading().close()
+        true
+    } catch (_: IOException) {
+        false
+    }
+
+    private class Checksum(val md5: String?)
+
+    private suspend fun checksumOf(entry: Entry): Checksum {
+        repeat(2) {
+            try {
+                return Checksum(
+                    engine.md5(entry.target) {
+                        entry.bytesChecked = it
+                        publish(entry)
+                    },
+                )
+            } catch (e: IOException) {
+                Log.w(TAG, "cannot read the file back", e)
+            }
         }
-        if (state !is DownloadState.Active) {
-            android.util.Log.d("OFD-DL", "transition id=${id.take(8)} state=${state::class.simpleName}")
+        return Checksum(null)
+    }
+
+    /** Waits until the download may use the network, and shows what it is waiting for. */
+    private suspend fun awaitNetwork(entry: Entry) {
+        combine(network, entry.mobileDataAllowed, entry.stopped) { state, _, _ -> state }.first { state ->
+            entry.obstacle = entry.obstacleOn(state)
+            publish(entry)
+            entry.obstacle == null && entry.stopped.value == null
         }
     }
+
+    /** Runs [block], but stops it as soon as [blocked] turns true. Then the result is null. */
+    private suspend fun <T : Any> runUnless(blocked: Flow<Boolean>, block: suspend () -> T): T? = coroutineScope {
+        val work = async { block() }
+        val guard = launch {
+            blocked.first { it }
+            work.cancel()
+        }
+        try {
+            work.await()
+        } catch (_: CancellationException) {
+            ensureActive()
+            null
+        } finally {
+            guard.cancel()
+        }
+    }
+
+    /** Waits for the end of a download, however it comes about, and leaves nothing incomplete behind. */
+    private suspend fun finish(entry: Entry) {
+        val end = try {
+            entry.work.await()
+        } catch (_: CancellationException) {
+            null
+        } catch (e: DownloadFailedException) {
+            DownloadState.Failed(entry.params, e.failure)
+        } catch (e: Exception) {
+            Log.w(TAG, "download failed unexpectedly", e)
+            DownloadState.Failed(entry.params, DownloadFailure.Unexpected("${e::class.simpleName}: ${e.message}"))
+        }
+        val remains = end !is DownloadState.Completed && !discard(entry)
+        if (!remains) records.remove(entry.id)
+        val idle = synchronized(this) {
+            entries -= entry.id
+            when {
+                end is DownloadState.Failed -> show(entry.id, end.copy(fileRemains = remains))
+                end != null -> show(entry.id, end)
+                remains -> addLeftover(entry.record(started = true), deletionFailed = true)
+            }
+            entries.isEmpty()
+        }
+        // Helps the system's network indicator to clear quickly.
+        if (idle) engine.closeIdleConnections()
+    }
+
+    /** Deletes the document, unless it still holds a file that was there before the download. */
+    private fun discard(entry: Entry): Boolean =
+        if (entry.transfer.started || entry.replacesLeftover || entry.target.isEmpty()) entry.target.delete() else true
+
+    /** Whether a card makes a statement about what is in [document]. */
+    private fun DownloadState.describes(document: Uri): Boolean = when (this) {
+        is DownloadState.Leftover -> targetUri == document
+        is DownloadState.Completed -> params.targetUri == document
+        is DownloadState.Failed -> fileRemains && params.targetUri == document
+        else -> false
+    }
+
+    /** Looks after a file of an earlier run of the app, which was killed before it was done with it. */
+    private fun restore(record: DownloadRecords.Record) {
+        val uri = record.uri.toUri()
+        if (synchronized(this) { entries.values.any { it.request.targetUri == uri } }) return
+        val target = targetFor(uri)
+        when {
+            !target.exists() -> records.remove(record.id)
+            // The answer may have taken so long that a new download has replaced the file, and its record.
+            record !in records.all() -> Unit
+            record.started -> addLeftover(record, deletionFailed = false)
+            else -> {
+                if (target.isEmpty()) target.delete()
+                records.remove(record.id)
+            }
+        }
+    }
+
+    @Synchronized
+    private fun addLeftover(record: DownloadRecords.Record, deletionFailed: Boolean) {
+        val uri = record.uri.toUri()
+        if (entries.values.any { it.request.targetUri == uri }) return
+        val state = DownloadState.Leftover(record.fileName, uri, deletionFailed)
+        _jobs.update { it + (record.id to DownloadJob(record.id, state)) }
+    }
+
+    private fun publish(entry: Entry) = _jobs.update {
+        if (entry.id in it) it + (entry.id to DownloadJob(entry.id, entry.state())) else it
+    }
+
+    /** Changes a card, but never brings back one that the user has removed. */
+    private fun show(id: String, state: DownloadState) =
+        _jobs.update { if (id in it) it + (id to DownloadJob(id, state)) else it }
 
     private fun remove(id: String) {
         _jobs.update { it - id }
-    }
-
-    private fun startService(context: Context) {
-        // minSdk = 33; startForegroundService is required.
-        context.startForegroundService(Intent(context, DownloadService::class.java))
-    }
-
-    private fun deletePartialFile(context: Context, uri: Uri) {
-        val resolver = context.contentResolver
-        val deleted = runCatching { resolver.delete(uri, null, null) }.getOrDefault(0)
-        if (deleted <= 0) {
-            val _ = runCatching { DocumentsContract.deleteDocument(resolver, uri) }
-        }
-    }
-
-    private fun resetPartialFile(context: Context, uri: Uri, stage: String): String? {
-        val resolver = context.contentResolver
-        return runCatching {
-            resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
-                FileOutputStream(pfd.fileDescriptor).use { fos ->
-                    fos.channel.truncate(0)
-                    fos.fd.sync()
-                }
-            } ?: error("No file descriptor")
-        }.exceptionOrNull()?.let { formatThrowable(stage, uri, it) }
-    }
-
-    private fun activeParamsOf(state: DownloadState?): DownloadParams? = when (state) {
-        is DownloadState.Active -> state.params
-        is DownloadState.Verifying -> state.params
-        else -> null
+        if (_jobs.value.values.none { it.state.isRunning }) hideNotification()
     }
 
     private fun sameFirmware(a: DownloadParams, b: DownloadParams): Boolean {
         // Strongest signal: matching server-supplied MD5.
-        if (!a.expectedMd5.isNullOrBlank() && !b.expectedMd5.isNullOrBlank()) {
-            return a.expectedMd5.equals(b.expectedMd5, ignoreCase = true)
-        }
+        val md5 = md5OrNull(a.expectedMd5)
+        val other = md5OrNull(b.expectedMd5)
+        if (md5 != null && other != null) return md5 == other
         // Fallback: matching display name (model + version) and expected file size.
         return a.displayName == b.displayName && a.expectedSize == b.expectedSize
     }
 
-    // Tiny inline util because kotlinx.coroutines.flow.update isn't imported above; we want
-    // the same atomic semantics without bringing in the full imports.
-    private inline fun <T> MutableStateFlow<T>.update(block: (T) -> T) {
-        while (true) {
-            val current = value
-            if (compareAndSet(current, block(current))) return
+    companion object {
+        private const val TAG = "OFD-DL"
+
+        /** Android already has its doubts, so silence need not last long to confirm them. */
+        private const val DOUBTFUL_NETWORK_LIMIT_MS = 60_000L
+
+        @Volatile private var instance: DownloadCoordinator? = null
+
+        /** The one coordinator of the app. */
+        fun get(context: Context): DownloadCoordinator =
+            instance ?: synchronized(this) { instance ?: create(context.applicationContext).also { instance = it } }
+
+        @VisibleForTesting
+        internal fun replaceWith(coordinator: DownloadCoordinator?) {
+            instance = coordinator
         }
+
+        private fun create(app: Context) = DownloadCoordinator(
+            createEngine = DownloadEngine::create,
+            network = networkStates(app),
+            records = DownloadRecords(File(app.noBackupFilesDir, "downloads.json")),
+            targetFor = { DocumentTarget(app, it) },
+            startService = { app.startForegroundService(Intent(app, DownloadService::class.java)) },
+            hideNotification = { NotificationManagerCompat.from(app).cancel(DownloadNotifications.NOTIFICATION_ID) },
+        )
     }
 }

@@ -117,6 +117,12 @@ Foreground work starts as soon as a save location is selected, including the
 Mirror token exchange. It stops when transfers and verification finish, even
 when completed cards remain in the Downloads tab.
 
+As long as the app is running, an interruption costs no progress. The downloader notes which parts of the file are on disk and asks only for the rest. Without a network it waits, however long that takes. With a network it tries again after growing pauses, follows `Retry-After`, and pauses the download when nothing has arrived for 10 minutes. A connection that has finished its part takes over half of what the slowest one still has to do.
+
+A download that began on Wi-Fi does not continue on mobile data by itself; its card asks first. Android 15 and later limit background downloads to six hours. The download then keeps its data and waits until the user opens the app and taps Continue.
+
+The free space is checked before the chosen document is touched, and an existing file that the user has chosen to overwrite stays as it is until the first new data arrives. If the app is killed during a download, the file has its final name and often its full size, but not all of its content. The next start therefore shows a card that warns about it and can delete it. Such a download cannot be continued.
+
 The downloader supports:
 
 - foreground-service download notification
@@ -124,11 +130,9 @@ The downloader supports:
 - HTTP range downloads when the server supports `206 Partial Content`
 - single-thread fallback when range requests are not supported
 - MD5 verification when the backend provides an expected MD5
-- retry on MD5 mismatch
+- one automatic repeat after an MD5 mismatch, except on mobile data
 
-MD5 comes from the catalog when available, or from the CDN checksum header.
-OPPO's China CDN exposes that header; the EU/global/India edges generally do not.
-If neither source supplies a checksum, the download completes unverified.
+MD5 comes from the catalog when available, or from the checksum header of the CDN: `x-amz-meta-filemd5` in China, `x-oss-meta-filemd5` elsewhere. Older packages can lack it. If neither source supplies a checksum, the download completes unverified.
 
 `Copy URL` resolves and verifies a link when pressed. The countdown shown afterwards belongs to that copied link. Gate and Mirror downloads renew their own links; the direct links that danielspringer.at lists for a few builds do not expire.
 
@@ -147,7 +151,7 @@ Nothing on the client can change this; the countdown reports what the link
 actually has left, which is why it is worth showing at all.
 
 Canceling a download cancels the HTTP calls, removes the download item, removes
-the notification, and deletes the partially written local file.
+the notification, and deletes the partially written local file. An older file that the download has not touched yet is kept.
 
 ## Diagnostics
 

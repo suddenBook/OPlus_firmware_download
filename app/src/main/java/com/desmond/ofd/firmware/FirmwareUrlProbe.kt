@@ -167,10 +167,10 @@ internal class FirmwareUrlProbe(
         }
         firmwareSizeProblem(totalSize, expectedSize)?.let { return failure(it) }
 
-        val md5 = resp.header("x-amz-meta-filemd5")?.trim()?.takeIf { it.isNotEmpty() }
-        if (!expectedMd5.isNullOrBlank() && md5 != null && !md5.equals(expectedMd5.trim(), ignoreCase = true)) {
-            return failure(LinkProblem.ChecksumMismatch)
-        }
+        // OPPO's CDN in China names the checksum the first way, its CDNs for other regions the second.
+        val md5 = md5OrNull(resp.header("x-amz-meta-filemd5") ?: resp.header("x-oss-meta-filemd5"))
+        val expected = md5OrNull(expectedMd5)
+        if (expected != null && md5 != null && md5 != expected) return failure(LinkProblem.ChecksumMismatch)
         return FirmwareUrlProbeResult.Success(
             totalSize = totalSize,
             acceptsRanges = resp.code == 206,

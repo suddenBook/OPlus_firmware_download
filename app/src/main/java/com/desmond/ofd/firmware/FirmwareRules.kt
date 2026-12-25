@@ -17,6 +17,11 @@ internal fun firmwareSizeProblem(resolvedSize: Long, expectedSize: Long): LinkPr
     return if (tooSmall || differs) LinkProblem.WrongSize(resolvedSize, expected) else null
 }
 
+/** [text] in lower case if it is an MD5. Sources also put blanks and words where a checksum belongs. */
+internal fun md5OrNull(text: String?): String? = text?.trim()?.lowercase(Locale.US)?.takeIf(MD5_RE::matches)
+
+private val MD5_RE = Regex("[0-9a-f]{32}")
+
 internal fun validateFirmwareSize(resolvedSize: Long, expectedSize: Long): String? =
     firmwareSizeProblem(resolvedSize, expectedSize)?.technicalDetail()
 

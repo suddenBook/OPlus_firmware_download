@@ -1,27 +1,25 @@
 package com.desmond.ofd.download
 
-import android.content.ContentResolver
-import android.net.Uri
-import android.util.Log
-import com.desmond.ofd.firmware.FirmwareDownloadGate
 import com.desmond.ofd.firmware.FirmwareUrlProbe
 import com.desmond.ofd.firmware.FirmwareUrlProbeResult
 import com.desmond.ofd.firmware.LinkProblem
 import com.desmond.ofd.firmware.isTransient
 import com.desmond.ofd.firmware.technicalDetail
-import com.desmond.ofd.firmware.validateFirmwareSize
 import com.desmond.ofd.http.FIRMWARE_ID_HEADER
 import com.desmond.ofd.http.FIRMWARE_ID_VALUE
 import com.desmond.ofd.http.FIRMWARE_USER_AGENT
 import com.desmond.ofd.http.RequestTrouble
 import com.desmond.ofd.http.await
+import com.desmond.ofd.http.isTransient
 import com.desmond.ofd.http.parseContentRange
-import com.desmond.ofd.http.withoutLocalAddress
+import com.desmond.ofd.http.technicalDetail
+import com.desmond.ofd.http.toTrouble
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -30,592 +28,511 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
-import java.io.FileOutputStream
+import okhttp3.Response
 import java.io.IOException
-import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.random.Random
+
+/** What a download has achieved so far. It outlives the passes of the engine, and each pass continues from it. */
+internal class Transfer(
+    /** The document holds data of this download. What it held before is gone. */
+    @Volatile var started: Boolean = false,
+    /** Called once, right before the old content of the document is removed. */
+    val onStart: () -> Unit = {},
+) {
+    @Volatile var segments: SegmentTable? = null
+    /** Parts of the file were fetched on their own, so the server can do that. */
+    @Volatile var usesRanges = false
+    /** Every byte has reached the storage. */
+    @Volatile var complete = false
+    /** The checksum the CDN names for the file. */
+    @Volatile var cdnMd5: String? = null
+    @Volatile var etag: String? = null
+    val written: Long get() = segments?.written ?: 0L
+}
+
+data class DownloadProgress(
+    val bytes: Long,
+    val totalBytes: Long,
+    val bytesPerSecond: Long = 0,
+    /** Nothing has arrived for a while, although there is a network. */
+    val stalled: Boolean = false,
+)
 
 /**
- * Multi-threaded HTTP downloader writing to a SAF [Uri] via random-offset writes.
+ * Downloads a firmware package into a document over many parallel range requests.
  *
- *  Flow:
- *   1. Probe the URL with `Range: bytes=0-0` to learn the total size.
- *   2. Pre-allocate the output file by writing one byte at the last offset.
- *   3. Split the file into up to [CHUNKS_PER_DOWNLOAD] chunks and download them concurrently.
- *      Chunks share one SAF file descriptor and use positional writes. Some providers behave
- *      poorly when the same document is opened for write many times concurrently; actual write
- *      throughput can still be provider-limited even while network reads remain parallel.
- *   4. A ticker emits aggregated progress every 250 ms.
- *   5. Cancellation: [cancel] closes every active OkHttp [Call] for the download id,
- *      including calls whose response body is already being read by coroutine workers.
+ * One call of [download] is one pass over the ranges that are still missing:
+ *
+ *  1. Get a link from the source and verify it with a one-byte request.
+ *  2. Check the free space while the document is still untouched.
+ *  3. Let up to [MAX_CONNECTIONS] workers fetch the segments. They share one file descriptor and
+ *     use positional writes, because some providers behave poorly when the same document is opened
+ *     for writing many times.
+ *  4. Wait until everything has reached the storage.
+ *
+ * Broken connections, busy servers and expired links are dealt with inside the pass. Each worker
+ * waits and tries again on its own, and none of them stops the others. The pass ends early when the
+ * file cannot be completed, when nothing has arrived for a long time, or when its coroutine is
+ * cancelled. The [Transfer] keeps what was achieved in every case.
  */
-class DownloadEngine(
+internal class DownloadEngine(
     private val httpClient: OkHttpClient,
+    /** For the short requests that lead to a link. They should fail much sooner than a slow body. */
+    linkClient: OkHttpClient,
     private val workerDispatcher: CoroutineDispatcher,
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val pause: suspend (Long) -> Unit = { delay(it) },
 ) {
-
-    private val callsByDownload = ConcurrentHashMap<String, MutableSet<Call>>()
-    private val firmwareUrlProbe = FirmwareUrlProbe(httpClient)
-
-    fun cancel(downloadId: String) {
-        // Probe/gate calls share this dispatcher and tag, while body-reading calls are also
-        // tracked below (OkHttp considers them finished once headers have been delivered).
-        (httpClient.dispatcher.queuedCalls() + httpClient.dispatcher.runningCalls())
-            .filter { it.request().tag() == downloadId }
-            .forEach(Call::cancel)
-        callsByDownload[downloadId]?.forEach { call ->
-            val _ = runCatching { call.cancel() }
-        }
-    }
-
-    /** Carries the status code so callers can tell "link expired" from a generic transport error. */
-    private class ChunkHttpException(val code: Int, message: String) : IOException(message)
-    private class ProbeException(val problem: LinkProblem, val fromGate: Boolean) :
-        IOException(problem.technicalDetail())
+    private val linkProbe = FirmwareUrlProbe(linkClient)
 
     suspend fun download(
-        downloadId: String,
-        urlProvider: DownloadUrlProvider,
-        contentResolver: ContentResolver,
-        targetUri: Uri,
-        expectedSize: Long,
-        expectedMd5: String? = null,
-        onProgress: suspend (bytesDownloaded: Long, totalBytes: Long, speedBps: Long) -> Unit,
-    ): DownloadOutcome {
-        val probe = try {
-            resolveDownloadLink(downloadId, urlProvider(), expectedSize, expectedMd5)
-        } catch (e: ProbeException) {
-            return outcomeOf(e, targetUri)
-        } catch (e: IOException) {
-            return DownloadOutcome.IoError(formatThrowable("download link", targetUri, e))
-        }
-        val totalSize = probe.totalSize
-        val urls = UrlHolder(urlProvider, initialUrl = probe.resolvedUrl) { raw ->
-            resolveDownloadLink(downloadId, raw, totalSize, expectedMd5 ?: probe.md5).resolvedUrl
-        }
-        if (!probe.acceptsRanges) {
-            return singleThreadedDownload(
-                downloadId, urls, contentResolver, targetUri, expectedSize, onProgress, knownSize = totalSize,
-            )
-        }
-
-        val threadCount = fixedThreadCount(totalSize)
-        if (threadCount <= 1) {
-            return singleThreadedDownload(
-                downloadId, urls, contentResolver, targetUri, expectedSize, onProgress, knownSize = totalSize,
-            )
-        }
-
-        val downloaded = AtomicLong(0L)
-        try {
-            withContext(workerDispatcher) {
-                val pfd = contentResolver.openFileDescriptor(targetUri, "rw")
-                    ?: throw IOException("cannot open Uri for parallel SAF write")
-                pfd.use { fd ->
-                    FileOutputStream(fd.fileDescriptor).use { output ->
-                        output.channel.truncate(0)
-                        try {
-                            preallocate(output.channel, totalSize)
-                        } catch (e: IOException) {
-                            // Pre-allocation isn't strictly required; positional writes will extend the file.
-                            Log.w(TAG, "Target pre-allocation failed; continuing with positional writes", e)
-                        } catch (e: SecurityException) {
-                            Log.w(TAG, "Target pre-allocation was denied; continuing with positional writes", e)
-                        }
-                        coroutineScope {
-                            // Keep progress reporting independent from the bounded download worker pool.
-                            val ticker = launch(Dispatchers.Default) {
-                                tickProgress(downloaded, totalSize, onProgress)
-                            }
-                            try {
-                                val chunks = splitChunks(totalSize, threadCount)
-                                chunks.map { chunk ->
-                                    async(workerDispatcher) {
-                                        downloadChunkWithRetry(
-                                            downloadId = downloadId,
-                                            urls = urls,
-                                            targetUri = targetUri,
-                                            outputChannel = output.channel,
-                                            chunk = chunk,
-                                            totalSize = totalSize,
-                                            downloaded = downloaded,
-                                        )
-                                    }
-                                }.awaitAll()
-                            } finally {
-                                ticker.cancel()
-                            }
-                            val finalBytes = downloaded.get()
-                            // Defensive invariant: every chunk only returns after writing its full range.
-                            if (finalBytes != totalSize) {
-                                throw IOException("Downloaded byte count mismatch: got $finalBytes, expected $totalSize")
-                            }
-                            // Final progress emit so the UI snaps to 100 %.
-                            onProgress(finalBytes, totalSize, 0L)
-                        }
-                        output.fd.sync()
-                    }
-                }
-            }
-        } catch (e: IOException) {
-            return DownloadOutcome.IoError(formatThrowable("parallel download", targetUri, e))
-        } catch (e: SecurityException) {
-            return DownloadOutcome.IoError(formatThrowable("parallel download", targetUri, e))
-        }
-        return DownloadOutcome.Success(totalSize)
-    }
-
-    private suspend fun resolveDownloadLink(
-        downloadId: String,
-        url: String,
+        sourceUrl: String,
+        target: DownloadTarget,
+        transfer: Transfer,
         expectedSize: Long,
         expectedMd5: String?,
-    ): FirmwareUrlProbeResult.Success = when (
-        // Chunks and the coordinator retry on their own.
-        val result = firmwareUrlProbe.probe(url, expectedSize, downloadId, expectedMd5, retryTransient = false)
-    ) {
-        is FirmwareUrlProbeResult.Success -> result
-        is FirmwareUrlProbeResult.Failure ->
-            throw ProbeException(result.problem, fromGate = FirmwareDownloadGate.isOplusDownloadGate(url))
-    }
-
-    /**
-     * What a failed link check means for the download. The caller may start over after an error
-     * with a status or an I/O error, so only trouble that can pass becomes one of these. So does
-     * a package that is gone behind a link without a gate, because its provider may have another
-     * link. A gate has already been asked for one.
-     */
-    private fun outcomeOf(e: ProbeException, targetUri: Uri): DownloadOutcome {
-        val problem = e.problem
-        val trouble = (problem as? LinkProblem.Request)?.trouble
-        return when {
-            trouble is RequestTrouble.Http ->
-                DownloadOutcome.HttpError(trouble.code, "download link could not be checked")
-            trouble != null -> DownloadOutcome.IoError(formatThrowable("download probe", targetUri, e))
-            problem is LinkProblem.GateError && problem.isTransient ->
-                DownloadOutcome.HttpError(problem.code.toInt(), problem.technicalDetail())
-            problem == LinkProblem.PackageGone && !e.fromGate ->
-                DownloadOutcome.HttpError(404, problem.technicalDetail())
-            else -> DownloadOutcome.LinkRejected("Download link: ${problem.technicalDetail()}")
+        /** How long to wait for a new byte. Asked again and again, because it may depend on the network. */
+        giveUpAfterMs: () -> Long = { GIVE_UP_AFTER_MS },
+        onProgress: (DownloadProgress) -> Unit,
+    ): Outcome = try {
+        coroutineScope {
+            val pass = Pass(sourceUrl, target, transfer, expectedSize, expectedMd5)
+            val watch = launch(Dispatchers.Default) { pass.watch(giveUpAfterMs, onProgress) }
+            pass.run()
+            watch.cancel()
         }
+        onProgress(DownloadProgress(transfer.written, transfer.written))
+        Outcome.Complete
+    } catch (e: DownloadFailedException) {
+        Outcome.Failed(e.failure)
+    } catch (e: StalledException) {
+        Outcome.Stalled(e.lastError?.describe() ?: "no answer")
     }
 
-    private fun fixedThreadCount(totalSize: Long): Int {
-        val sizeMb = totalSize / (1L shl 20)
-        return when {
-            sizeMb < 16 -> 1
-            sizeMb < 128 -> 4
-            sizeMb < 1024 -> 16
-            else -> CHUNKS_PER_DOWNLOAD
-        }.coerceAtMost(totalSize.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
-            .coerceAtLeast(1)
-    }
+    /** Not for the main thread, because closing a TLS connection sends a farewell. */
+    fun closeIdleConnections() = httpClient.connectionPool.evictAll()
 
-    private fun splitChunks(totalSize: Long, threadCount: Int): List<Chunk> {
-        val baseChunkSize = totalSize / threadCount
-        return (0 until threadCount).map { i ->
-            val start = i * baseChunkSize
-            val end = if (i == threadCount - 1) totalSize - 1 else start + baseChunkSize - 1
-            Chunk(i, start, end)
-        }
-    }
-
-    @Throws(IOException::class)
-    private fun preallocate(channel: FileChannel, size: Long) {
-        if (size > 0) {
-            writeFullyAt(channel, ByteArray(1), length = 1, position = size - 1)
-        }
-    }
-
-    /**
-     * Plain (non-receiver) suspend function so `isActive` unambiguously refers to the calling
-     * coroutine's job, not whichever `CoroutineScope` happens to be in implicit scope.
-     * `delay(...)` itself throws on cancellation, so the loop naturally exits when the
-     * surrounding `launch` is cancelled in the `finally` block of [download].
-     */
-    private suspend fun tickProgress(
-        downloaded: AtomicLong,
-        totalSize: Long,
-        onProgress: suspend (Long, Long, Long) -> Unit,
-    ) {
-        var lastBytes = 0L
-        var lastTimeMs = System.currentTimeMillis()
-        while (currentCoroutineContext().isActive) {
-            delay(250)
-            val now = System.currentTimeMillis()
-            val current = downloaded.get()
-            val deltaB = current - lastBytes
-            val deltaT = (now - lastTimeMs).coerceAtLeast(1)
-            val speed = deltaB * 1000L / deltaT
-            onProgress(current, totalSize, speed)
-            lastBytes = current
-            lastTimeMs = now
-        }
-    }
-
-    /**
-     * Wraps [downloadChunk] with in-task resume. On transient I/O failure, a chunk keeps the
-     * bytes already written and requests only the remaining range. Only consecutive failures
-     * that make no forward progress count against [maxStalledAttempts].
-     *
-     * A rejection that means "this link expired" ([URL_REFRESH_CODES]) is handled separately:
-     * the chunk asks [urls] for a fresh URL and retries immediately without counting a stall.
-     * Otherwise a signature expiring part-way through a multi-GB download would fail every
-     * chunk at once and discard gigabytes of correctly written bytes.
-     */
-    private suspend fun downloadChunkWithRetry(
-        downloadId: String,
-        urls: UrlHolder,
-        targetUri: Uri,
-        outputChannel: FileChannel,
-        chunk: Chunk,
-        totalSize: Long,
-        downloaded: AtomicLong,
-        maxStalledAttempts: Int = 3,
-        maxUrlRefreshes: Int = 5,
-    ) {
-        var bytesDone = 0L
-        var stalledAttempts = 0
-        var urlRefreshes = 0
-        var lastError: IOException? = null
-        while (bytesDone < chunk.length) {
-            // Honour cancellation BEFORE another retry — when the coordinator cancels the
-            // download, we want chunks to bail out instead of opening fresh connections.
-            if (!currentCoroutineContext().isActive) {
-                throw CancellationException("Chunk ${chunk.index} cancelled before retry")
+    /** The MD5 of the document in lower-case hex. Throws an [IOException] when it cannot be read to its end. */
+    suspend fun md5(target: DownloadTarget, onProgress: (Long) -> Unit): String = withContext(workerDispatcher) {
+        val digest = MessageDigest.getInstance("MD5")
+        val buffer = ByteArray(BUFFER_BYTES)
+        var done = 0L
+        var reportAt = nowMs()
+        target.openForReading().use { input ->
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+                done += count
+                if (nowMs() >= reportAt) {
+                    onProgress(done)
+                    reportAt = nowMs() + TICK_MS
+                }
             }
-            if (stalledAttempts >= maxStalledAttempts) break
-            val (url, generation) = urls.current()
-            val attemptStartBytes = bytesDone
-            try {
-                downloadChunk(
-                    downloadId = downloadId,
-                    url = url,
-                    targetUri = targetUri,
-                    outputChannel = outputChannel,
-                    chunk = chunk,
-                    startOffset = chunk.start + bytesDone,
-                    totalSize = totalSize,
-                    onChunkBytes = { delta ->
-                        bytesDone += delta
-                        downloaded.addAndGet(delta)
-                    },
+        }
+        digest.digest().toHexString()
+    }
+
+    private inner class Pass(
+        sourceUrl: String,
+        private val target: DownloadTarget,
+        private val transfer: Transfer,
+        private val expectedSize: Long,
+        private val expectedMd5: String?,
+    ) {
+        private val urls = UrlHolder(sourceUrl, ::waitForSource, nowMs, ::verify)
+        private val calls: MutableSet<Call> = ConcurrentHashMap.newKeySet()
+        /** Workers that are busy with the storage at this moment. */
+        private val writing = AtomicInteger()
+        @Volatile private lateinit var link: FirmwareUrlProbeResult.Success
+        @Volatile private var lastError: IOException? = null
+        /** When the source began to refuse, and how much was on disk then. */
+        private var refusedSince = 0L
+        private var refusedAt = NOT_REFUSED
+        private var linksWithoutRanges = 0
+
+        suspend fun run() {
+            urls.refresh(seenGeneration = 0)
+            val ranged = link.acceptsRanges
+            val table = transfer.segments?.takeIf { ranged }
+                ?: SegmentTable(link.totalSize, if (ranged) connectionsFor(link.totalSize) else 1)
+            transfer.segments = table
+            transfer.usesRanges = ranged
+            withContext(workerDispatcher) {
+                target.openForWriting().use { file ->
+                    if (!transfer.started) requireRoom(file, table.totalSize)
+                    fetchAll(table, file, ranged)
+                    whileWriting { file.sync() }
+                    transfer.complete = true
+                }
+            }
+        }
+
+        /** Reports the progress, and ends a pass that has stopped making any. */
+        suspend fun watch(giveUpAfterMs: () -> Long, onProgress: (DownloadProgress) -> Unit) {
+            val samples = ArrayDeque<Pair<Long, Long>>()
+            var last = transfer.written
+            var changedAt = nowMs()
+            while (true) {
+                delay(TICK_MS)
+                val now = nowMs()
+                val written = transfer.written
+                // A slow storage is not the source's fault. Some drives need minutes for a single write.
+                if (written != last || writing.get() > 0) {
+                    last = written
+                    changedAt = now
+                }
+                if (now - changedAt >= giveUpAfterMs()) throw StalledException(lastError)
+                samples.addLast(now to written)
+                if (samples.size > SPEED_SAMPLES) samples.removeFirst()
+                val (since, before) = samples.first()
+                onProgress(
+                    DownloadProgress(
+                        bytes = written,
+                        totalBytes = transfer.segments?.totalSize ?: expectedSize,
+                        bytesPerSecond = ((written - before) * 1000 / (now - since).coerceAtLeast(1)).coerceAtLeast(0),
+                        stalled = now - changedAt >= STALLED_AFTER_MS,
+                    ),
                 )
-                // Defensive invariant: downloadChunk only returns after reading the requested range.
-                if (bytesDone != chunk.length) {
-                    throw IOException("Chunk ${chunk.index} stopped at $bytesDone of ${chunk.length} bytes")
-                }
-                return
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: IOException) {
-                if (!currentCoroutineContext().isActive) {
-                    // Re-classify socket-closed-from-cancel as cancellation so the parent
-                    // coroutineScope sees a normal cancel, not a child failure.
-                    throw CancellationException("Chunk ${chunk.index} cancelled mid-read").apply { initCause(e) }
-                }
-                lastError = e
-                if (bytesDone > attemptStartBytes) urlRefreshes = 0
-                // "Link expired" is not a stall: the bytes already written are still good and a
-                // fresh URL fetches the rest. Bounded so a genuinely forbidden URL still fails.
-                if (e is ChunkHttpException && e.code in URL_REFRESH_CODES && urlRefreshes < maxUrlRefreshes) {
-                    urlRefreshes += 1
-                    if (urls.refresh(generation) != null) continue
-                }
-                if (bytesDone > attemptStartBytes) {
-                    stalledAttempts = 0
-                } else {
-                    stalledAttempts += 1
-                    if (stalledAttempts < maxStalledAttempts) {
-                        delay(500L * stalledAttempts) // 500 ms, 1000 ms
-                    }
-                }
             }
         }
-        throw lastError ?: IOException("Chunk ${chunk.index} failed at $bytesDone of ${chunk.length} bytes")
-    }
 
-    private suspend fun downloadChunk(
-        downloadId: String,
-        url: String,
-        targetUri: Uri,
-        outputChannel: FileChannel,
-        chunk: Chunk,
-        startOffset: Long,
-        totalSize: Long,
-        onChunkBytes: (Long) -> Unit,
-    ) {
-        val builder = Request.Builder()
-            .url(url)
-            .header("Range", "bytes=$startOffset-${chunk.end}")
-            .header("Accept-Encoding", "identity")
-            .header(FIRMWARE_ID_HEADER, FIRMWARE_ID_VALUE)
-            .header("User-Agent", FIRMWARE_USER_AGENT)
-            .header("Accept", "*/*")
-            .tag(downloadId)
-        val request = builder.build()
-        val call = httpClient.newCall(request)
-        val unregister = registerCall(downloadId, call)
-        try {
-            call.await().use { resp ->
-                if (resp.code != 206) {
-                    throw ChunkHttpException(resp.code, "Chunk ${chunk.index} HTTP ${resp.code}")
-                }
-                val contentRange = parseContentRange(resp.header("Content-Range"))
-                    ?: throw IOException("Chunk ${chunk.index}: missing/invalid Content-Range")
-                if (contentRange.start != startOffset ||
-                    contentRange.end != chunk.end ||
-                    contentRange.totalSize != totalSize
-                ) {
-                    throw IOException(
-                        "Chunk ${chunk.index}: unexpected Content-Range " +
-                            "${resp.header("Content-Range")} for bytes=$startOffset-${chunk.end}/$totalSize",
-                    )
-                }
+        private fun requireRoom(file: TargetWriter, size: Long) {
+            val room = file.room(size) ?: return
+            if (room < size) throw DownloadFailedException(DownloadFailure.NoSpace(needed = size, free = room))
+        }
+
+        private suspend fun fetchAll(table: SegmentTable, file: TargetWriter, ranged: Boolean) = coroutineScope {
+            // A worker that is blocked in a read does not notice that it was cancelled, until its socket is closed.
+            launch(Dispatchers.Default) {
                 try {
-                    val expectedBytes = contentRange.length
-                    val buf = ByteArray(BUFFER_SIZE)
-                    var bytesRead = 0L
-                    resp.body.byteStream().use { input ->
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val n = input.read(buf)
-                            if (n == -1) break
-                            if (bytesRead + n > expectedBytes) {
-                                throw IOException(
-                                    "Chunk ${chunk.index} exceeded expected length: " +
-                                        "${bytesRead + n} > $expectedBytes",
-                                )
-                            }
-                            writeFullyAt(outputChannel, buf, n, startOffset + bytesRead)
-                            bytesRead += n
-                            onChunkBytes(n.toLong())
+                    awaitCancellation()
+                } finally {
+                    calls.forEach(Call::cancel)
+                }
+            }
+            val complete = Job()
+            repeat(if (ranged) connectionsFor(table.totalSize) else 1) {
+                launch {
+                    work(table, file, ranged)
+                    if (table.isComplete) complete.complete()
+                }
+            }
+            complete.join()
+            // A worker that a server has told to wait may still be waiting, for nothing.
+            coroutineContext.cancelChildren()
+        }
+
+        private suspend fun work(table: SegmentTable, file: TargetWriter, ranged: Boolean) {
+            val buffer = ByteArray(BUFFER_BYTES)
+            var failures = 0
+            var restarts = 0
+            while (true) {
+                val segment = table.claim() ?: return
+                val (url, generation) = urls.current()
+                val error = try {
+                    if (!ranged && table.written > 0) {
+                        // Each of these costs everything so far, so there cannot be many.
+                        if (++restarts > MAX_RESTARTS) throw DownloadFailedException(NO_RANGES)
+                        table.restart()
+                    }
+                    fetch(url, segment, ranged) { body ->
+                        copy(body, segment, buffer) { count ->
+                            whileWriting { store(file, table, segment, buffer, count) }
+                            failures = 0
                         }
                     }
-                    if (bytesRead != expectedBytes) {
-                        throw IOException("Chunk ${chunk.index} incomplete: got $bytesRead, expected $expectedBytes")
-                    }
-                } catch (e: SecurityException) {
-                    throw IOException(formatThrowable("chunk ${chunk.index} SAF write", targetUri, e), e)
+                    null
+                } catch (e: IOException) {
+                    e
+                } finally {
+                    table.release(segment)
                 }
-            }
-        } catch (e: IOException) {
-            if (call.isCanceled()) throw downloadCanceled(e)
-            throw e
-        } finally {
-            unregister()
-        }
-    }
-
-    private suspend fun singleThreadedDownload(
-        downloadId: String,
-        urls: UrlHolder,
-        contentResolver: ContentResolver,
-        targetUri: Uri,
-        expectedSize: Long,
-        onProgress: suspend (Long, Long, Long) -> Unit,
-        knownSize: Long,
-    ): DownloadOutcome {
-        repeat(3) { attempt ->
-            val (url, generation) = urls.current()
-            val outcome = singleThreadedDownloadOnce(
-                downloadId, url, contentResolver, targetUri, expectedSize, onProgress, knownSize,
-            )
-            if (outcome !is DownloadOutcome.HttpError || outcome.code !in URL_REFRESH_CODES ||
-                attempt == 2 || urls.refresh(generation) == null
-            ) return outcome
-        }
-        error("Unreachable download retry state")
-    }
-
-    private suspend fun singleThreadedDownloadOnce(
-        downloadId: String,
-        url: String,
-        contentResolver: ContentResolver,
-        targetUri: Uri,
-        expectedSize: Long,
-        onProgress: suspend (Long, Long, Long) -> Unit,
-        knownSize: Long = -1L,
-    ): DownloadOutcome = withContext(workerDispatcher) {
-        val builder = Request.Builder()
-            .url(url)
-            .header("Accept-Encoding", "identity")
-            .header(FIRMWARE_ID_HEADER, FIRMWARE_ID_VALUE)
-            .header("User-Agent", FIRMWARE_USER_AGENT)
-            .header("Accept", "*/*")
-            .tag(downloadId)
-        val request = builder.build()
-        val call = httpClient.newCall(request)
-        val unregister = registerCall(downloadId, call)
-        try {
-            call.await().use { resp ->
-                if (!resp.isSuccessful) {
-                    return@withContext DownloadOutcome.HttpError(resp.code, resp.message)
+                currentCoroutineContext().ensureActive()
+                if (error == null) continue
+                failures++
+                if (error is HttpException && !error.trouble.isTransient) {
+                    urls.refresh(generation)
+                    // Links expire all the time. Only a new link that is refused as well calls for patience.
+                    if (failures == 1) continue
                 }
-                val responseSize = resp.body.contentLength()
-                validateFirmwareSize(responseSize, knownSize)?.let { problem ->
-                    return@withContext DownloadOutcome.IoError(formatMessage("single download size", targetUri, problem))
-                }
-                val total = if (knownSize > 0) knownSize else responseSize
-                validateFirmwareSize(total, expectedSize)?.let { problem ->
-                    return@withContext DownloadOutcome.IoError(
-                        formatMessage("single download size", targetUri, problem),
-                    )
-                }
-                try {
-                    val pfd = contentResolver.openFileDescriptor(targetUri, "rw")
-                        ?: return@withContext DownloadOutcome.IoError(
-                            formatMessage("single download SAF open", targetUri, "cannot open Uri"),
-                        )
-                    pfd.use { fd ->
-                        FileOutputStream(fd.fileDescriptor).use { fos ->
-                            fos.channel.truncate(0)
-                            fos.channel.position(0)
-                            val buf = ByteArray(BUFFER_SIZE)
-                            var totalRead = 0L
-                            var lastReportBytes = 0L
-                            var lastReportTime = System.currentTimeMillis()
-                            resp.body.byteStream().use { input ->
-                                while (true) {
-                                    currentCoroutineContext().ensureActive()
-                                    val n = input.read(buf)
-                                    if (n == -1) break
-                                    if (total > 0 && totalRead + n > total) {
-                                        return@withContext DownloadOutcome.IoError(
-                                            formatMessage("single download read", targetUri, "Response exceeded the expected file size"),
-                                        )
-                                    }
-                                    fos.write(buf, 0, n)
-                                    totalRead += n
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastReportTime >= 250) {
-                                        val deltaB = totalRead - lastReportBytes
-                                        val deltaT = (now - lastReportTime).coerceAtLeast(1)
-                                        onProgress(totalRead, total, deltaB * 1000 / deltaT)
-                                        lastReportBytes = totalRead
-                                        lastReportTime = now
-                                    }
-                                }
-                            }
-                            if (total > 0 && totalRead != total) {
-                                return@withContext DownloadOutcome.IoError(
-                                    formatMessage(
-                                        "single download read",
-                                        targetUri,
-                                        "Downloaded byte count mismatch: got $totalRead, expected $total",
-                                    ),
-                                )
-                            }
-                            onProgress(totalRead, total, 0L)
-                            fos.fd.sync()
-                        }
-                    }
-                } catch (e: SecurityException) {
-                    return@withContext DownloadOutcome.IoError(formatThrowable("single download SAF write", targetUri, e))
-                }
-                DownloadOutcome.Success(total)
-            }
-        } catch (e: IOException) {
-            if (call.isCanceled()) throw downloadCanceled(e)
-            DownloadOutcome.IoError(formatThrowable("single download", targetUri, e))
-        } catch (e: SecurityException) {
-            DownloadOutcome.IoError(formatThrowable("single download", targetUri, e))
-        } finally {
-            unregister()
-        }
-    }
-
-    /** Stream-hash the target file with MD5 (lower-case hex). Null on failure. */
-    suspend fun computeMd5(contentResolver: ContentResolver, uri: Uri): String? =
-        withContext(workerDispatcher) {
-            runCatching {
-                val md = MessageDigest.getInstance("MD5")
-                val input = contentResolver.openInputStream(uri) ?: return@withContext null
-                input.use {
-                    val buf = ByteArray(BUFFER_SIZE)
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val n = input.read(buf)
-                        if (n == -1) break
-                        md.update(buf, 0, n)
-                    }
-                }
-                md.digest().joinToString("") { "%02x".format(it) }
-            }.getOrElse {
-                if (it is CancellationException) throw it
-                null
+                waitAfter(error, failures)
             }
         }
 
-    private fun registerCall(downloadId: String, call: Call): () -> Unit {
-        callsByDownload.compute(downloadId) { _, existing ->
-            (existing ?: ConcurrentHashMap.newKeySet()).also { it += call }
-        }
-        return {
-            callsByDownload.computeIfPresent(downloadId) { _, calls ->
+        private suspend fun fetch(
+            url: String,
+            segment: SegmentTable.Segment,
+            ranged: Boolean,
+            consume: suspend (InputStream) -> Unit,
+        ) {
+            val start = segment.position
+            val end = segment.end
+            val request = Request.Builder()
+                .url(url)
+                .header("Accept-Encoding", "identity")
+                .header(FIRMWARE_ID_HEADER, FIRMWARE_ID_VALUE)
+                .header("User-Agent", FIRMWARE_USER_AGENT)
+                .header("Accept", "*/*")
+            if (ranged) request.header("Range", "bytes=$start-$end")
+            val call = httpClient.newCall(request.build())
+            calls += call
+            try {
+                call.await().use { response ->
+                    if (response.code != if (ranged) 206 else 200) throw HttpException(response.toTrouble())
+                    if (ranged) requireRange(response, start, end)
+                    val length = response.body.contentLength()
+                    if (length != -1L && length != end - start + 1) {
+                        throw IOException("Response has $length bytes instead of ${end - start + 1}")
+                    }
+                    requireSameFile(response)
+                    consume(response.body.byteStream())
+                }
+            } finally {
                 calls -= call
-                calls.takeIf { it.isNotEmpty() }
             }
         }
-    }
 
-    private fun writeFullyAt(
-        channel: FileChannel,
-        bytes: ByteArray,
-        length: Int,
-        position: Long,
-    ) {
-        val buffer = ByteBuffer.wrap(bytes, 0, length)
-        var offset = position
-        while (buffer.hasRemaining()) {
-            val written = channel.write(buffer, offset)
-            if (written <= 0) throw IOException("FileChannel wrote $written bytes")
-            offset += written
+        private fun requireRange(response: Response, start: Long, end: Long) {
+            val header = response.header("Content-Range")
+            val range = parseContentRange(header)
+            if (range?.start != start || range.end != end || range.totalSize != link.totalSize) {
+                throw IOException("Content-Range is $header for bytes $start-$end of ${link.totalSize}")
+            }
+        }
+
+        /**
+         * Without a checksum nothing would show that the parts of the file belong to different
+         * versions, so then they must at least carry the same tag.
+         */
+        private fun requireSameFile(response: Response) {
+            if (expectedMd5 != null || transfer.cdnMd5 != null) return
+            val tag = response.header("ETag") ?: return
+            val first = synchronized(transfer) { transfer.etag ?: tag.also { transfer.etag = it } }
+            if (tag != first) throw DownloadFailedException(DownloadFailure.FileReplaced)
+        }
+
+        private fun store(
+            file: TargetWriter,
+            table: SegmentTable,
+            segment: SegmentTable.Segment,
+            buffer: ByteArray,
+            count: Int,
+        ) {
+            start(file)
+            file.write(buffer, count, segment.position)
+            val written = table.advance(segment, count)
+            // Some phones accept data they have no room for, and admit it only when the file is synced at the end.
+            if (written / LOOK_EVERY_BYTES != (written - count) / LOOK_EVERY_BYTES && file.isStorageFull()) {
+                throw DownloadFailedException(DownloadFailure.Storage(StorageTrouble.FULL, "no free space left"))
+            }
+        }
+
+        private inline fun whileWriting(block: () -> Unit) {
+            writing.incrementAndGet()
+            try {
+                block()
+            } finally {
+                writing.decrementAndGet()
+            }
+        }
+
+        /**
+         * Hands the body to [write] in large pieces, but holds nothing back for long. Whatever has
+         * arrived when the connection breaks is written as well.
+         */
+        private suspend fun copy(
+            body: InputStream,
+            segment: SegmentTable.Segment,
+            buffer: ByteArray,
+            write: (Int) -> Unit,
+        ) {
+            var held = 0
+            var writeAt = nowMs() + HOLD_AT_MOST_MS
+            fun flush() {
+                val count = held
+                held = 0
+                if (count > 0) write(count)
+                writeAt = nowMs() + HOLD_AT_MOST_MS
+            }
+            try {
+                while (segment.missing > held) {
+                    currentCoroutineContext().ensureActive()
+                    val wanted = minOf(segment.missing - held, buffer.size.toLong() - held).toInt()
+                    val count = body.read(buffer, held, wanted)
+                    if (count < 0) throw IOException("Connection closed ${segment.missing - held} bytes too early")
+                    held += count
+                    if (held == buffer.size || nowMs() >= writeAt) flush()
+                }
+            } finally {
+                // A cancelled download that has not written anything yet must not begin with it now.
+                if (transfer.started || currentCoroutineContext().isActive) flush()
+            }
+        }
+
+        /** Removes the old content, but not before there is something to take its place. */
+        private fun start(file: TargetWriter) {
+            if (transfer.started) return
+            synchronized(transfer) {
+                if (transfer.started) return
+                transfer.onStart()
+                file.truncate()
+                transfer.started = true
+            }
+        }
+
+        /** Follows a link to the file and checks that it is the right one. */
+        private suspend fun verify(url: String): String {
+            val size = transfer.segments?.totalSize ?: expectedSize
+            val md5 = expectedMd5 ?: transfer.cdnMd5
+            when (val result = linkProbe.probe(url, size, expectedMd5 = md5, retryTransient = false)) {
+                is FirmwareUrlProbeResult.Failure -> throw LinkException(result.problem)
+                is FirmwareUrlProbeResult.Success -> {
+                    // A server may ignore a range now and then. Believing it at once would mean to start over, and
+                    // to fetch the whole package over a single connection.
+                    if (!result.acceptsRanges && (transfer.usesRanges || ++linksWithoutRanges < 2)) {
+                        throw IOException("Range ignored")
+                    }
+                    link = result
+                    refusedAt = NOT_REFUSED
+                    if (transfer.cdnMd5 == null) transfer.cdnMd5 = result.md5
+                    return result.resolvedUrl
+                }
+            }
+        }
+
+        /** Decides after a failed attempt to get a link whether to try again, and waits until then. */
+        private suspend fun waitForSource(error: IOException, failures: Int) {
+            val failure = error.finalFailure() ?: return waitAfter(error, failures)
+            // What is on disk is worth some patience: a source that is being restarted gives odd answers. And as long
+            // as other connections deliver, nothing is lost by asking again.
+            val written = transfer.written
+            if (written == 0L) throw DownloadFailedException(failure, error)
+            if (written != refusedAt) {
+                refusedAt = written
+                refusedSince = nowMs()
+            } else if (nowMs() - refusedSince >= REFUSAL_HOLDS_MS) throw DownloadFailedException(failure, error)
+            lastError = error
+            pause((FIRST_CONFIRM_MS shl (failures - 1).coerceAtMost(4)).coerceAtMost(LONGEST_CONFIRM_MS))
+        }
+
+        private suspend fun waitAfter(error: IOException, failures: Int) {
+            lastError = error
+            val longest = (FIRST_PAUSE_MS shl (failures - 1).coerceAtMost(10)).coerceAtMost(LONGEST_PAUSE_MS)
+            // The random part keeps the workers from coming back all at once.
+            pause(maxOf(Random.nextLong(longest / 2, longest + 1), error.retryAfterMs()))
         }
     }
 
-    sealed interface DownloadOutcome {
-        data class Success(val totalSize: Long) : DownloadOutcome
-        data class HttpError(val code: Int, val message: String) : DownloadOutcome
-        data class IoError(val message: String) : DownloadOutcome
+    sealed interface Outcome {
+        /** Every byte is on the storage. */
+        data object Complete : Outcome
 
-        /** The link cannot be used, and starting over would not change that. */
-        data class LinkRejected(val message: String) : DownloadOutcome
-    }
-
-    private data class Chunk(val index: Int, val start: Long, val end: Long) {
-        val length: Long get() = end - start + 1
+        /** Nothing has arrived for as long as the caller wanted to wait. */
+        data class Stalled(val detail: String) : Outcome
+        data class Failed(val failure: DownloadFailure) : Outcome
     }
 
     companion object {
-        // 64 chunks per large download, with enough download-only workers for two full-speed
-        // downloads at once. Extra downloads queue/share this pool without starving app IO.
-        // A CN manual bucket can return 404 while the same package is on the automatic CDN.
-        // Re-resolution includes that fallback and remains bounded for a truly missing file.
-        private val URL_REFRESH_CODES = setOf(401, 403, 404, 410)
-        const val CHUNKS_PER_DOWNLOAD = 64
-        const val MAX_CONCURRENT_CALLS = CHUNKS_PER_DOWNLOAD * 2
-        private const val BUFFER_SIZE = 256 * 1024
-        private const val TAG = "OFD-DownloadEngine"
+        /**
+         * Connections for a large package. The CDN limits the speed of each connection, so the
+         * download gets faster with their number.
+         */
+        const val MAX_CONNECTIONS = 64
+        const val GIVE_UP_AFTER_MS = 10 * 60_000L
+
+        /** Requests that wait for an answer at the same time. Those that receive data do not count. */
+        private const val MAX_CONCURRENT_CALLS = MAX_CONNECTIONS * 2
+
+        /** Must not exceed [SegmentTable.SMALLEST_TAKEOVER]. */
+        const val BUFFER_BYTES = 256 * 1024
+        private const val HOLD_AT_MOST_MS = 1_000L
+        private const val TICK_MS = 250L
+        private const val SPEED_SAMPLES = 12
+        private const val STALLED_AFTER_MS = 10_000L
+        private const val FIRST_PAUSE_MS = 500L
+        private const val LONGEST_PAUSE_MS = 30_000L
+        private const val FIRST_CONFIRM_MS = 5_000L
+        private const val LONGEST_CONFIRM_MS = 60_000L
+        private const val REFUSAL_HOLDS_MS = 2 * 60_000L
+        private const val NOT_REFUSED = -1L
+        private const val MAX_RESTARTS = 2
+        private val NO_RANGES = DownloadFailure.Unexpected("no ranges, and every connection broke before the end")
+        private const val LOOK_EVERY_BYTES = 64L shl 20
+
+        /** An engine with threads and connections of its own, so that it cannot starve the rest of the app. */
+        fun create(base: OkHttpClient = OkHttpClient()): DownloadEngine {
+            val client = base.newBuilder()
+                .dispatcher(
+                    Dispatcher().apply {
+                        maxRequests = MAX_CONCURRENT_CALLS
+                        maxRequestsPerHost = MAX_CONCURRENT_CALLS
+                    },
+                )
+                // Force HTTP/1.1: under HTTP/2, all chunk requests multiplex over one TCP connection,
+                // sharing one congestion window. HTTP/1.1 gives one TCP per request — OPPO CDN throttles
+                // ~0.5 MiB/s per connection, so per-chunk parallelism scales aggregate throughput.
+                .protocols(listOf(Protocol.HTTP_1_1))
+                .connectionPool(ConnectionPool(MAX_CONCURRENT_CALLS * 2, 5, TimeUnit.MINUTES))
+                .connectTimeout(15, TimeUnit.SECONDS)
+                // Also limits the TLS handshake and the wait for an answer. A new connection continues
+                // where a silent one stopped, so there is no need to be patient with it.
+                .readTimeout(30, TimeUnit.SECONDS)
+                .build()
+            // Links have a queue of their own, so that they never wait behind the ranges that need them.
+            val linkClient = client.newBuilder().dispatcher(Dispatcher())
+                .readTimeout(20, TimeUnit.SECONDS).callTimeout(45, TimeUnit.SECONDS).build()
+            val threads = AtomicInteger()
+            // Each worker occupies a thread while it reads. The number of workers is limited, so the threads need not be.
+            val workers = Executors.newCachedThreadPool { task ->
+                Thread(task, "OFD-download-${threads.incrementAndGet()}").apply { isDaemon = true }
+            }.asCoroutineDispatcher()
+            return DownloadEngine(client, linkClient, workers)
+        }
+
+        private fun connectionsFor(size: Long): Int = when {
+            size < 16L shl 20 -> 1
+            size < 128L shl 20 -> 4
+            size < 1L shl 30 -> 16
+            else -> MAX_CONNECTIONS
+        }
     }
 }
 
-internal fun formatThrowable(stage: String, uri: Uri, throwable: Throwable): String =
-    formatMessage(
-        stage = stage,
-        uri = uri,
-        detail = "${throwable::class.simpleName ?: "Throwable"}: ${throwable.message ?: "(no message)"}",
-    )
+/** The server did not answer a range request with the range. */
+private class HttpException(val trouble: RequestTrouble.Http) : IOException("HTTP ${trouble.code}")
 
-internal fun formatMessage(stage: String, uri: Uri, detail: String): String =
-    "Stage: $stage\n" +
-        "Uri: ${uri.scheme ?: "unknown"}://${uri.authority ?: "unknown"}\n" +
-        withoutLocalAddress(detail)
+private class LinkException(val problem: LinkProblem) : IOException(problem.technicalDetail())
 
-private fun downloadCanceled(cause: Throwable): CancellationException =
-    CancellationException("Download canceled").apply { initCause(cause) }
+private class StalledException(val lastError: IOException?) : Exception()
+
+/** What this error means for the whole download, or null when it helps to wait. */
+private fun IOException.finalFailure(): DownloadFailure? =
+    if (this is LinkException && !problem.isTransient) DownloadFailure.BadLink(problem) else null
+
+private fun IOException.retryAfterMs(): Long {
+    val trouble = when (this) {
+        is HttpException -> trouble
+        is LinkException -> (problem as? LinkProblem.Request)?.trouble
+        else -> null
+    }
+    return ((trouble as? RequestTrouble.Http)?.retryAfterSeconds ?: 0) * 1000
+}
+
+private fun IOException.describe(): String = when (this) {
+    is HttpException -> trouble.technicalDetail()
+    is LinkException -> problem.technicalDetail()
+    else -> toTrouble().technicalDetail()
+}
