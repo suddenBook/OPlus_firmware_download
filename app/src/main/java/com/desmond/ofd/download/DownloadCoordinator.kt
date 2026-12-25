@@ -29,11 +29,14 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.File
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Runs the downloads of the app and shows their state through [jobs], one entry per card.
@@ -77,6 +80,10 @@ class DownloadCoordinator internal constructor(
 
     /** The downloads that are not finished, by id. Guarded by this object. */
     private val entries = mutableMapOf<String, Entry>()
+    /** Those of them that take room from the storage now, or are about to. */
+    private val underWay: MutableSet<Entry> = ConcurrentHashMap.newKeySet()
+    /** One for each storage, by its [Transfer.volume], so that only one download at a time asks for room there. */
+    private val roomChecks = ConcurrentHashMap<Long, Mutex>()
     /** What an earlier run of the app has noted. Read before this run notes anything. */
     private val earlierRecords = scope.async { records.all() }
 
@@ -286,20 +293,20 @@ class DownloadCoordinator internal constructor(
     }
 
     private suspend fun prepare(entry: Entry) {
+        // First of all, because a provider may take long to answer, and by then the phone may have left the network.
+        entry.usesAnyNetwork = network.first().let { it.connected && it.metered }
         earlierRecords.join()
         entry.replacesLeftover = records.all().any { it.started && it.uri == entry.request.targetUri.toString() }
         entry.target.secure()
         entry.target.name()?.let { entry.params = entry.request.copy(displayName = it) }
         records.put(entry.record(started = false))
-        entry.usesAnyNetwork = network.first().let { it.connected && it.metered }
     }
 
     /** One pass of the engine, as soon as it may run. Returns the final state if there is nothing left to do or to try. */
     private suspend fun transfer(entry: Entry): DownloadState? {
         awaitNetwork(entry)
         // While the download was waiting, others may have taken the room. To go on would end with the loss of everything.
-        val claim = entry.transfer.claim
-        if (entry.transfer.started && claim > 0 && !entry.target.hasRoomFor(claim)) {
+        if (!joinIfItFits(entry)) {
             entry.stopped.value = PauseReason.NO_SPACE
             publish(entry)
             return null
@@ -336,13 +343,19 @@ class DownloadCoordinator internal constructor(
                 },
             )
         }
+        underWay -= entry
         // Idle connections belong to the network that was there before.
         if (outcome == null) engine.closeIdleConnections()
         // Also when the pass was only interrupted. No other one could fill gaps that nobody knows.
         entry.transfer.storageFailure?.let { return DownloadState.Failed(entry.params, it) }
         when (outcome) {
             null, DownloadEngine.Outcome.Complete -> Unit
-            is DownloadEngine.Outcome.Failed -> return DownloadState.Failed(entry.params, outcome.failure)
+            is DownloadEngine.Outcome.Failed -> when {
+                // A drive that is not plugged in still has everything. It may also have come back a moment ago.
+                outcome.failure.isLostFile && (!entry.target.isStorageThere() || isAsLeft(entry) == true) ->
+                    entry.stopped.value = PauseReason.NO_DRIVE
+                else -> return DownloadState.Failed(entry.params, outcome.failure)
+            }
             is DownloadEngine.Outcome.Stalled -> when {
                 // Connected, but probably not to the internet. A change there is what the download waits for.
                 // Where Android cannot tell, there may be none, so it also tries again now and then.
@@ -363,6 +376,24 @@ class DownloadCoordinator internal constructor(
     private fun neededByOthers(entry: Entry, volume: Long): Long =
         entries.values.filter { it !== entry && it.transfer.volume == volume }.sumOf { it.transfer.claim }
 
+    /**
+     * Counts a download among those that are under way, unless the storage has too little room for all of them. Those that
+     * wait do not matter, or none could go on where there is room for only one.
+     */
+    private suspend fun joinIfItFits(entry: Entry): Boolean {
+        val volume = entry.transfer.volume
+        // The engine does this for a new download, once it knows the size of the package.
+        if (!entry.transfer.started || entry.transfer.claim == 0L || volume == null) {
+            underWay += entry
+            return true
+        }
+        // One after the other, because the next one has to know whether this one goes on.
+        return roomChecks.computeIfAbsent(volume) { Mutex() }.withLock {
+            val needed = (underWay + entry).filter { it.transfer.volume == volume }.sumOf { it.transfer.claim }
+            entry.target.hasRoomFor(needed).also { if (it) underWay += entry }
+        }
+    }
+
     /** Compares the complete file with its checksum. Returns null when it has to be downloaded again, or was stopped. */
     private suspend fun verify(entry: Entry): DownloadState? {
         val expected = entry.md5 ?: entry.transfer.cdnMd5
@@ -375,6 +406,11 @@ class DownloadCoordinator internal constructor(
         entry.bytesChecked = null
         return when {
             checksum == null -> null
+            checksum.md5 == null && !entry.target.isStorageThere() -> {
+                entry.stopped.value = PauseReason.NO_DRIVE
+                publish(entry)
+                null
+            }
             checksum.md5 == null -> DownloadState.Completed(entry.params, FileCheck.UNREADABLE)
             checksum.md5 == expected -> DownloadState.Completed(entry.params, FileCheck.VERIFIED)
             // A second copy is rarely better, so it gets one chance, and only where it costs nothing.
@@ -458,6 +494,7 @@ class DownloadCoordinator internal constructor(
             Log.w(TAG, "download failed unexpectedly", e)
             DownloadState.Failed(entry.params, DownloadFailure.Unexpected("${e::class.simpleName}: ${e.message}"))
         }
+        underWay -= entry
         val remains = end !is DownloadState.Completed && !discard(entry)
         when {
             !remains -> records.remove(entry.id)
@@ -479,12 +516,22 @@ class DownloadCoordinator internal constructor(
         if (idle) engine.closeIdleConnections()
     }
 
-    /** Deletes the document, unless it still holds a file that was there before the download. */
+    /** Deletes the document, unless it holds a file from before the download, or one that has replaced it since. */
     private fun discard(entry: Entry): Boolean = when {
         // The open file has shown that it is deleted. The access to a document ends with it, so nobody else could tell.
         entry.transfer.storageFailure?.isLostFile == true -> true
+        entry.transfer.started && isAsLeft(entry) == false -> true
         entry.transfer.started || entry.replacesLeftover || entry.target.isEmpty() -> entry.target.delete()
         else -> true
+    }
+
+    /**
+     * Whether the document still has the size that the last pass has left. While nobody has it open, the user can delete
+     * it and save another file under its name. Null when nobody can tell.
+     */
+    private fun isAsLeft(entry: Entry): Boolean? {
+        val size = entry.target.size() ?: return null
+        return entry.transfer.sizeLeft?.let { it == size }
     }
 
     /** Whether a card makes a statement about what is in [document]. */

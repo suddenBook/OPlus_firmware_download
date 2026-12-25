@@ -222,7 +222,7 @@ internal class DownloadEngine(
                         transfer.complete = true
                     }
                 } finally {
-                    if (transfer.started) transfer.sizeLeft = target.size()
+                    if (transfer.started) transfer.sizeLeft = target.size() ?: transfer.sizeLeft
                 }
             }
         }

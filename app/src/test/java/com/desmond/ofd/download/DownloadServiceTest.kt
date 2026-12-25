@@ -117,7 +117,7 @@ class DownloadServiceTest {
         val failed = start()
         await<DownloadState.Failed>(failed)
         assertFalse(wakeLockIsHeld())
-        assertEquals(context.getString(R.string.notification_some_failed), text())
+        assertEquals(context.getString(R.string.download_failed), text())
         assertTrue("the notification can be swiped away", notification()!!.flags and Notification.FLAG_ONGOING_EVENT == 0)
         coordinator.dismiss(failed)
         assertNull("nothing is left to tell", notification())
@@ -209,7 +209,7 @@ class DownloadServiceTest {
         waitFor { state(id) is DownloadState.Failed }
         service.startCommand(0, 1)
         settle()
-        assertEquals(context.getString(R.string.notification_some_failed), text())
+        assertEquals(context.getString(R.string.download_failed), text())
         assertTrue(isStopped())
         assertFalse("it stays when the service goes", shadowOf(service.get()).notificationShouldRemoved)
     }

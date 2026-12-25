@@ -111,6 +111,21 @@ class DownloadProgressCardTest {
         assertEquals(listOf("continue"), pressed)
     }
 
+    @Test fun the_speed_has_the_unit_it_is_counted_in() {
+        show(DownloadState.Active(PARAMS, 1L shl 30, 4L shl 30, speedBps = 2L shl 20))
+        compose.onNodeWithText("2.0 MiB/s", substring = true).assertIsDisplayed()
+        state = DownloadState.Active(PARAMS, 1L shl 30, 4L shl 30, speedBps = 2L shl 10)
+        compose.onNodeWithText("2 KiB/s", substring = true).assertIsDisplayed()
+    }
+
+    @Test fun when_the_drive_is_missing_the_card_says_what_to_do() {
+        show(DownloadState.Paused(PARAMS, 1L shl 30, 4L shl 30, PauseReason.NO_DRIVE))
+        compose.onNodeWithText(text(R.string.download_paused)).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.download_paused_no_drive)).assertIsDisplayed()
+        press(R.string.download_continue)
+        assertEquals(listOf("continue"), pressed)
+    }
+
     @Test fun without_a_check_the_report_still_names_the_app_the_phone_and_the_source() {
         val params = PARAMS.copy(sourceUrl = "https://gate.test/downloadCheck?id=private")
         show(DownloadState.Failed(params, DownloadFailure.Unexpected(DETAIL)))

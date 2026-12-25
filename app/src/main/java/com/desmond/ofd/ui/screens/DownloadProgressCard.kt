@@ -119,8 +119,8 @@ private fun StatusTitle(state: DownloadState) {
                     is DownloadState.Paused -> when (state.reason) {
                         PauseReason.NO_NETWORK -> R.string.download_waiting_for_network
                         PauseReason.MOBILE_DATA_ONLY -> R.string.download_waiting_for_unmetered
-                        PauseReason.TIME_LIMIT, PauseReason.NO_DATA, PauseReason.NO_SPACE, PauseReason.APP_CLOSED ->
-                            R.string.download_paused
+                        PauseReason.TIME_LIMIT, PauseReason.NO_DATA, PauseReason.NO_SPACE, PauseReason.NO_DRIVE,
+                        PauseReason.APP_CLOSED -> R.string.download_paused
                     }
                     is DownloadState.Verifying -> R.string.verifying
                     is DownloadState.Completed -> when (state.check) {
@@ -172,6 +172,7 @@ private fun PausedContent(state: DownloadState.Paused, onContinue: () -> Unit, o
                 PauseReason.TIME_LIMIT -> R.string.download_paused_time_limit
                 PauseReason.NO_DATA -> R.string.download_paused_no_data
                 PauseReason.NO_SPACE -> R.string.download_paused_no_space
+                PauseReason.NO_DRIVE -> R.string.download_paused_no_drive
                 PauseReason.APP_CLOSED -> R.string.download_paused_app_closed
             },
         ),
@@ -384,8 +385,8 @@ private fun formatBytesShort(bytes: Long): String = when {
 
 private fun formatSpeed(bps: Long): String = when {
     bps <= 0 -> "—"
-    bps >= 1L shl 20 -> "%.1f MB/s".format(bps / (1L shl 20).toDouble())
-    bps >= 1L shl 10 -> "%.0f KB/s".format(bps / (1L shl 10).toDouble())
+    bps >= 1L shl 20 -> "%.1f MiB/s".format(bps / (1L shl 20).toDouble())
+    bps >= 1L shl 10 -> "%.0f KiB/s".format(bps / (1L shl 10).toDouble())
     else -> "$bps B/s"
 }
 

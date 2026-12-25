@@ -73,8 +73,11 @@ enum class PauseReason {
     /** The source has sent nothing for a long time. Only the user can continue it. */
     NO_DATA,
 
-    /** Other apps have taken the room that the rest needs. Only the user can make some, and continue it. */
+    /** Others have taken the room that the rest needs. Only the user can make some, and continue it. */
     NO_SPACE,
+
+    /** The memory card or USB drive with the file is not plugged in. Only the user can change that, and continue it. */
+    NO_DRIVE,
 
     /** It was under way when the app was closed or killed. In the next run of the app only the user can continue it. */
     APP_CLOSED,

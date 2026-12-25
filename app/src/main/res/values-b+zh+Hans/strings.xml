@@ -10,7 +10,7 @@
     <string name="download_start_failed">无法开始下载，请重试。</string>
     <string name="download_choice_lost">应用已重新启动，之前选择的固件信息已丢失。请重新检查，然后点按“下载”。</string>
     <string name="file_picker_missing">无法打开文件选择器。请确认系统自带的“文件”应用已启用。</string>
-    <string name="save_location_permission_failed">无法保留该保存位置的访问权限。请换一个文件夹或文件提供程序。</string>
+    <string name="save_location_permission_failed">无法保留该保存位置的访问权限。请换一个保存位置。</string>
     <string name="copied_to_clipboard">已复制：%1$s</string>
     <string name="detected_device">检测到的设备</string>
     <string name="installed_version">已安装：%1$s</string>
@@ -91,9 +91,9 @@
     <string name="no_active_downloads">没有正在进行的下载</string>
     <string name="downloading">正在下载</string>
     <string name="cancel">取消</string>
-    <string name="verifying">正在验证</string>
+    <string name="verifying">正在校验</string>
     <string name="computing_md5">正在计算 MD5…</string>
-    <string name="download_complete_md5_verified">下载完成。MD5 已验证。</string>
+    <string name="download_complete_md5_verified">下载完成，MD5 校验通过。</string>
     <string name="download_complete">下载完成</string>
     <string name="done">完成</string>
     <string name="download_failed">下载失败</string>
@@ -110,7 +110,8 @@
     <string name="download_paused_mobile_data">目前只有移动数据、热点等按流量计费的网络可用，下载可能产生费用。连接到不按流量计费的网络（例如家中的 Wi-Fi）后，将自动继续下载。</string>
     <string name="download_paused_time_limit">Android 限制了应用在后台下载的时长。已下载的内容都会保留。</string>
     <string name="download_paused_no_data">已有 10 分钟没有收到任何数据。已下载的内容都会保留。</string>
-    <string name="download_paused_no_space">剩余空间不足以完成此下载。请先腾出一些空间，然后继续。已下载的内容都会保留。</string>
+    <string name="download_paused_no_space">剩余空间不足以完成此下载（已计入其他下载还需要的空间）。请先腾出一些空间，然后继续。已下载的内容都会保留。</string>
+    <string name="download_paused_no_drive">找不到存有此文件的存储卡或 U 盘。请重新插入，然后继续。已下载的内容都会保留。</string>
     <string name="download_paused_app_closed">下载期间应用被关闭。可以从上次保存的进度继续下载。</string>
     <string name="download_continue">继续</string>
     <string name="download_continue_on_mobile_data">使用移动数据继续下载</string>
@@ -125,7 +126,7 @@
     <string name="download_delete_file">删除文件</string>
     <string name="download_delete_failed">应用无法删除这个不完整的文件。如果它仍然存在，请用文件管理器将其删除，切勿安装。</string>
     <string name="download_error_no_space">此下载需要 %1$s 可用空间（包括预留空间和其他下载还需要的空间），但目前只有 %2$s。</string>
-    <string name="download_error_storage_full">存储空间已满。</string>
+    <string name="download_error_storage_full">可用空间不足，未能完成下载。</string>
     <string name="download_error_file_too_large">此存储设备不支持大于 4 GiB 的文件。请保存到手机存储，或使用 exFAT 格式的存储设备。</string>
     <string name="download_error_storage">无法写入文件。</string>
     <string name="download_error_file_gone">文件已不在原处，可能已被移动或删除，或者存储设备已被移除。</string>
@@ -172,7 +173,7 @@
     <string name="notification_firmware_download">固件下载</string>
     <string name="notification_idle">空闲</string>
     <string name="notification_n_downloads">%1$d 个下载进行中</string>
-    <string name="notification_some_failed">完成时出现错误</string>
+    <string name="notification_some_failed">部分下载失败</string>
     <string name="copy_diagnostics">复制诊断信息</string>
     <string name="diagnostics">诊断信息</string>
     <string name="copy_url_working">正在获取链接…</string>

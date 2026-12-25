@@ -250,14 +250,17 @@ class DownloadEngineRecoveryTest {
         val storage = SlowlyCountingStorage(spare = 40 * MIB, countsAtOnce = false)
         val busy = ConcurrentHashMap.newKeySet<Thread>()
         val count = target.onWrite
+        val deadline = System.nanoTime() + 20_000_000_000
         target.onWrite = {
             busy += Thread.currentThread()
+            // On a busy machine a few of them could otherwise fill the storage before the others have begun.
+            while (busy.size < 64 && System.nanoTime() < deadline) Thread.sleep(1)
             count(it)
         }
         val outcome = DownloadEngine.create(large.client)
             .download("https://cdn.test/large.zip", target, transfer, 1L shl 30, null) {}
         assertEquals(StorageTrouble.FULL, ((outcome as Outcome.Failed).failure as DownloadFailure.Storage).trouble)
-        assertTrue("${busy.size} connections", busy.size > 32)
+        assertTrue("${busy.size} connections", busy.size >= 64)
         val limit = 40 * MIB + 64 * DownloadEngine.BUFFER_BYTES
         assertTrue("${storage.written} bytes written", storage.written.get() in 30 * MIB..limit)
     }
@@ -348,6 +351,18 @@ class DownloadEngineRecoveryTest {
         assertEquals(StorageTrouble.GONE, ((download() as Outcome.Failed).failure as DownloadFailure.Storage).trouble)
         assertFalse(transfer.complete)
         assertFalse("not even an empty file is left", target.file.exists())
+    }
+
+    @Test fun a_size_that_cannot_be_read_once_does_not_cost_the_progress() = runBlocking {
+        interruptAfter(40 * MIB)
+        // The drive goes after the first look at the document, and is back when the download goes on.
+        val looks = AtomicInteger()
+        target.onTouch = { if (looks.incrementAndGet() == 2) target.isMounted = false }
+        assertEquals(StorageTrouble.GONE, ((download() as Outcome.Failed).failure as DownloadFailure.Storage).trouble)
+        target.onTouch = {}
+        target.isMounted = true
+        assertEquals(Outcome.Complete, download())
+        assertServedOnce()
     }
 
     @Test fun nothing_is_written_into_a_file_that_has_taken_the_place_of_the_own_one() = runBlocking {

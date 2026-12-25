@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
@@ -28,11 +29,13 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowEnvironment
 import org.robolectric.shadows.ShadowStorageManager
+import org.robolectric.shadows.StorageVolumeBuilder
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -343,6 +346,29 @@ class DocumentTargetTest {
         assertTrue(target.exists())
         ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED)
         assertFalse("a card that is not in its slot", documentOn("1234-ABCD").isStorageThere())
+    }
+
+    @Test fun nobody_knows_anything_either_until_the_provider_has_found_the_storage() {
+        val provider = Robolectric.setupContentProvider(Documents::class.java, "com.android.externalstorage.documents")
+        provider.file = file
+        shadowOf(context.getSystemService(StorageManager::class.java)).addStorageVolume(
+            StorageVolumeBuilder("card", temporary.root, "card", Process.myUserHandle(), Environment.MEDIA_MOUNTED)
+                .setFsUuid("1234-ABCD").build(),
+        )
+        for (drive in listOf("1234-ABCD", "primary")) {
+            val target = documentOn(drive)
+            assertTrue(target.isStorageThere())
+            // Android calls a storage mounted some time before that.
+            provider.onOpen = { throw FileNotFoundException("No root for $drive") }
+            provider.onDelete = provider.onOpen
+            assertFalse(target.isStorageThere())
+            assertTrue("nobody can say that it is gone", target.exists())
+            assertFalse(target.delete())
+            provider.onOpen = {}
+        }
+        file.delete()
+        assertTrue(documentOn("1234-ABCD").isStorageThere())
+        assertFalse("now it is certain", documentOn("1234-ABCD").exists())
     }
 
     @Test fun a_waiting_download_can_ask_whether_the_rest_still_fits() {

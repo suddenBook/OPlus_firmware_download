@@ -22,8 +22,9 @@ class DownloadNotificationsTest {
 
     @Test fun shows_only_what_is_known() {
         assertEquals("25%  •  1.00 GiB / 4.00 GiB", textFor(active(speed = 0)))
-        assertEquals("25%  •  1.00 GiB / 4.00 GiB  •  2.0 MB/s", textFor(active(speed = 2L shl 20)))
-        assertEquals("25%  •  2.00 GiB / 8.00 GiB  •  4.0 MB/s", textFor(active(speed = 2L shl 20), active(speed = 2L shl 20)))
+        assertEquals("25%  •  1.00 GiB / 4.00 GiB  •  2 KiB/s", textFor(active(speed = 2L shl 10)))
+        assertEquals("25%  •  1.00 GiB / 4.00 GiB  •  2.0 MiB/s", textFor(active(speed = 2L shl 20)))
+        assertEquals("25%  •  2.00 GiB / 8.00 GiB  •  4.0 MiB/s", textFor(active(speed = 2L shl 20), active(speed = 2L shl 20)))
     }
 
     @Test fun what_moves_comes_before_what_waits() {
@@ -31,7 +32,7 @@ class DownloadNotificationsTest {
         val waiting = DownloadState.Paused(PARAMS, 1, 4, PauseReason.NO_NETWORK)
         assertEquals(context.getString(R.string.computing_md5), textFor(verifying, waiting))
         assertEquals(context.getString(R.string.computing_md5), textFor(verifying, verifying))
-        assertEquals("25%  •  1.00 GiB / 4.00 GiB  •  2.0 MB/s", textFor(active(speed = 2L shl 20), waiting))
+        assertEquals("25%  •  1.00 GiB / 4.00 GiB  •  2.0 MiB/s", textFor(active(speed = 2L shl 20), waiting))
         assertEquals(context.getString(R.string.download_waiting_for_network), textFor(waiting, waiting))
     }
 
@@ -40,8 +41,11 @@ class DownloadNotificationsTest {
         val completed = DownloadState.Completed(PARAMS, FileCheck.VERIFIED)
         val failed = DownloadState.Failed(PARAMS, DownloadFailure.Unexpected(""))
         assertEquals(context.getString(R.string.download_notification_open_app), textFor(completed, failed, stopped))
-        assertEquals(context.getString(R.string.notification_some_failed), textFor(completed, failed))
         assertEquals(context.getString(R.string.download_complete), textFor(completed))
+        assertEquals(context.getString(R.string.notification_some_failed), textFor(completed, failed))
+        // Whoever reads that something has finished looks for a file, but there is none.
+        assertEquals(context.getString(R.string.download_failed), textFor(failed))
+        assertEquals(context.getString(R.string.download_failed), textFor(failed, failed))
     }
 
     @Test fun a_tap_clears_only_what_waits_for_nothing_any_more() {

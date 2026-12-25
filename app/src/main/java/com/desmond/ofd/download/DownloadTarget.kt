@@ -119,10 +119,20 @@ internal class DocumentTarget(context: Context, private val uri: Uri) : Download
     }
 
     override fun isStorageThere(): Boolean {
-        val drive = drive() ?: return Environment.getExternalStorageState() == Environment.MEDIA_MOUNTED
-        return storage.storageVolumes.any {
-            it.uuid.equals(drive, ignoreCase = true) && it.state == Environment.MEDIA_MOUNTED
-        }
+        val drive = drive()
+        val state = if (drive == null) Environment.getExternalStorageState()
+        else storage.storageVolumes.find { it.uuid.equals(drive, ignoreCase = true) }?.state
+        return state == Environment.MEDIA_MOUNTED && isKnownToProvider()
+    }
+
+    /** Android calls a storage mounted some time before its own provider can find anything there. */
+    private fun isKnownToProvider(): Boolean = try {
+        resolver.openFileDescriptor(uri, "r")?.close()
+        true
+    } catch (e: FileNotFoundException) {
+        e.message?.startsWith("No root for") != true
+    } catch (_: Exception) {
+        true
     }
 
     // Opened for reading, because Android's own provider needs some room when a document is closed that was open for

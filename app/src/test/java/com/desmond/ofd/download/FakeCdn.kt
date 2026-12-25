@@ -145,6 +145,7 @@ internal class FileTarget(val file: File) : DownloadTarget {
     @Volatile var volume: Long? = 1L
     @Volatile var reserve = 0L
     @Volatile var room: Long? = null
+    @Volatile var onRoom: () -> Unit = {}
     @Volatile var spare: () -> Long? = { null }
     @Volatile var canResize = true
     /** The storage takes the room for the whole file as soon as it knows the size. */
@@ -157,12 +158,14 @@ internal class FileTarget(val file: File) : DownloadTarget {
     @Volatile var onRead: (InputStream) -> InputStream = { it }
     @Volatile var onExists: () -> Unit = {}
     @Volatile var deletable = true
+    @Volatile var canTellSize = true
     /** False for a provider that cannot tell whether data has reached the storage. */
     @Volatile var canSync = true
     /** The app has lost its access. */
     @Volatile var isOutOfReach = false
     /** The drive is plugged in. */
     @Volatile var isMounted = true
+    @Volatile var onStorageCheck: () -> Unit = {}
     val writes = AtomicInteger()
 
     override fun secure() {
@@ -185,7 +188,10 @@ internal class FileTarget(val file: File) : DownloadTarget {
         private val output = content.channel
         override val volume get() = this@FileTarget.volume
         override val reserve get() = this@FileTarget.reserve
-        override fun room(wanted: Long) = room
+        override fun room(wanted: Long): Long? {
+            onRoom()
+            return room
+        }
         override fun spare() = this@FileTarget.spare()
         override fun resize(size: Long): Boolean {
             onResize(size)
@@ -212,6 +218,7 @@ internal class FileTarget(val file: File) : DownloadTarget {
 
     override fun openForReading(): InputStream {
         onTouch()
+        if (!isMounted) throw IOException("no drive")
         return onRead(file.inputStream())
     }
 
@@ -223,6 +230,7 @@ internal class FileTarget(val file: File) : DownloadTarget {
 
     override fun isStorageThere(): Boolean {
         onTouch()
+        onStorageCheck()
         return isMounted
     }
 
@@ -233,7 +241,7 @@ internal class FileTarget(val file: File) : DownloadTarget {
 
     override fun size(): Long? {
         onTouch()
-        return if (isOutOfReach || !isMounted || !file.exists()) null else file.length()
+        return if (isOutOfReach || !isMounted || !canTellSize || !file.exists()) null else file.length()
     }
 
     override fun delete(): Boolean {

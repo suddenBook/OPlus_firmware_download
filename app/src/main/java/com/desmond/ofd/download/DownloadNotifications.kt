@@ -10,10 +10,8 @@ import androidx.core.app.NotificationCompat
 import com.desmond.ofd.R
 
 /**
- * Builds a single summary notification representing the aggregate state of all in-flight
- * downloads. With multi-download support we no longer post one notification per download —
- * the Downloads tab shows the per-download breakdown; the notification just keeps the user
- * informed that work is happening and surfaces aggregate progress.
+ * Builds the one notification for all downloads together. It shows what is going on, how far all of
+ * it has got, and in the end how it went. The Downloads tab has the details of each download.
  */
 object DownloadNotifications {
 
@@ -93,8 +91,9 @@ object DownloadNotifications {
                 text = context.getString(
                     when {
                         states.any { it is DownloadState.Paused } -> R.string.download_notification_open_app
-                        states.any { it is DownloadState.Failed } -> R.string.notification_some_failed
-                        else -> R.string.download_complete
+                        states.none { it is DownloadState.Failed } -> R.string.download_complete
+                        states.any { it is DownloadState.Completed } -> R.string.notification_some_failed
+                        else -> R.string.download_failed
                     },
                 ),
                 indeterminate = false,
@@ -155,8 +154,8 @@ object DownloadNotifications {
 
     private fun formatSpeed(bps: Long): String = when {
         bps <= 0 -> ""
-        bps >= 1L shl 20 -> "%.1f MB/s".format(bps / (1L shl 20).toDouble())
-        bps >= 1L shl 10 -> "%.0f KB/s".format(bps / (1L shl 10).toDouble())
+        bps >= 1L shl 20 -> "%.1f MiB/s".format(bps / (1L shl 20).toDouble())
+        bps >= 1L shl 10 -> "%.0f KiB/s".format(bps / (1L shl 10).toDouble())
         else -> "$bps B/s"
     }
 }
