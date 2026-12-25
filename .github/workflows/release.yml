@@ -124,6 +124,13 @@ jobs:
           path: app-release.apk
           if-no-files-found: error
 
+      - name: Upload R8 mapping
+        uses: actions/upload-artifact@v7
+        with:
+          name: r8-mapping-${{ steps.version.outputs.name }}
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: error
+
       - name: Write release notes
         shell: bash
         env:

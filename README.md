@@ -5,8 +5,6 @@ realme, and OnePlus devices.
 
 Minimum supported Android version: Android 13.
 
-Release APKs are currently arm64-v8a only.
-
 ## Backends
 
 The app queries up to three sources in parallel.

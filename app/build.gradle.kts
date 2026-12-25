@@ -30,7 +30,7 @@ android {
     defaultConfig {
         applicationId = "com.desmond.ofd"
         minSdk = 33
-        targetSdk = 36
+        targetSdk = 37
         versionCode = 13
         versionName = "1.6.2"
 
@@ -46,11 +46,9 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
+            optimization {
+                enable = true
+            }
         }
     }
     compileOptions {
@@ -78,14 +76,6 @@ android {
                 "--add-opens=java.desktop/java.awt.font=ALL-UNNAMED",
                 "--add-opens=jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED",
             )
-        }
-    }
-    splits {
-        abi {
-            isEnable = true
-            reset()
-            include("arm64-v8a")
-            isUniversalApk = false
         }
     }
     packaging {

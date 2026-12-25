@@ -1,0 +1,3 @@
+# The app is open source, so nothing needs hiding. Readable class and method names keep stack traces in user logs
+# usable without the mapping file.
+-dontobfuscate
