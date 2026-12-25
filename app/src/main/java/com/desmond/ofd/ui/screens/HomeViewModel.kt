@@ -132,7 +132,7 @@ sealed interface HomeUiState {
 class HomeViewModel(
     application: Application,
     private val realmeOtaSource: RealmeOtaSource = RealmeOtaSource(),
-    private val danielspringerSource: DanielspringerSource = DanielspringerSource(application),
+    private val danielspringerSource: DanielspringerSource = DanielspringerSource(),
     private val mirrorClient: MirrorClient = MirrorClient(application),
     private val getSnapshot: () -> DeviceSnapshot = { DeviceProps.snapshot(useShellFallback = true) },
     private val enqueueDownload: (Application, DownloadParams) -> String? = { app, params ->

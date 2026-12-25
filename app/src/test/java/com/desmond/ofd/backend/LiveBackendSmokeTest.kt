@@ -39,7 +39,7 @@ import java.util.concurrent.TimeUnit
 class LiveBackendSmokeTest {
     @Test fun danielspringer_plk110_gate_and_download_ranges() = runBlocking {
         assumeTrue(System.getenv("OFD_LIVE_SMOKE") == "1")
-        val result = DanielspringerSource(RuntimeEnvironment.getApplication()).latest("PLK110", SaleRegion.CHINA)
+        val result = DanielspringerSource().latest("PLK110", SaleRegion.CHINA)
         assertTrue("danielspringer lookup failed", result is DanielspringerLookup.Found)
         result as DanielspringerLookup.Found
         assertTrue(result.source is FirmwareSource.Gate)

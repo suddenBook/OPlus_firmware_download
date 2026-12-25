@@ -18,6 +18,6 @@ internal const val FIRMWARE_USER_AGENT =
 // server validates ONLY the `oplus-ota|` prefix — the value after the pipe is ignored (a
 // random number, "banana", or empty all pass; anything without the prefix gets 2309) — and
 // it is unrelated to any Heytap account, so a hardcoded constant is correct and stable.
-// Harmless on non-OPPO hosts (danielspringer's S3 / the gauss CDN ignore unknown headers).
+// Harmless on other hosts, such as the gauss CDN, which ignore unknown headers.
 internal const val FIRMWARE_ID_HEADER = "userId"
 internal const val FIRMWARE_ID_VALUE = "oplus-ota|16001011"

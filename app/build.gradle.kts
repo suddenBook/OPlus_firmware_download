@@ -108,7 +108,6 @@ dependencies {
     implementation(libs.androidx.navigation.compose)
 
     implementation(libs.okhttp)
-    implementation(libs.jsoup)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
 

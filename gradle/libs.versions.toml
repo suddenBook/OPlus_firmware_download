@@ -12,7 +12,6 @@ core = "1.20.0"
 
 # Networking & parsing
 okhttp = "5.5.1"
-jsoup = "1.24.1"
 kotlinxSerializationJson = "1.13.0"
 kotlinxCoroutines = "1.11.0"
 
@@ -41,7 +40,6 @@ androidx-navigation-compose = { group = "androidx.navigation", name = "navigatio
 
 # Networking
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
-jsoup = { group = "org.jsoup", name = "jsoup", version.ref = "jsoup" }
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerializationJson" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "kotlinxCoroutines" }
 

@@ -2,11 +2,8 @@ package com.desmond.ofd.ui.screens
 
 import android.os.Looper
 import com.desmond.ofd.R
-import com.desmond.ofd.backend.danielspringer.BreakerStore
 import com.desmond.ofd.backend.danielspringer.DanielspringerApi
-import com.desmond.ofd.backend.danielspringer.DanielspringerClient
 import com.desmond.ofd.backend.danielspringer.DanielspringerSource
-import com.desmond.ofd.backend.danielspringer.ScrapeBreaker
 import com.desmond.ofd.backend.mirror.MirrorClient
 import com.desmond.ofd.backend.realmeota.RealmeOtaSource
 import com.desmond.ofd.backend.realmeota.data.Component
@@ -31,7 +28,6 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
-import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
@@ -113,8 +109,6 @@ class HomeViewModelCheckTest {
             realmeOtaSource = realmeOta,
             danielspringerSource = DanielspringerSource(
                 api = DanielspringerApi(client(danielspringerRequests) { """{"count":0,"releases":[]}""" }),
-                scraper = DanielspringerClient(OkHttpClient.Builder().addInterceptor { throw IOException("offline") }.build()),
-                breaker = ScrapeBreaker(EMPTY_STORE),
             ),
             mirrorClient = MirrorClient(
                 application, baseUrl = "https://mirror.test", key = "fixture-key", userAgent = "fixture-agent",
@@ -156,13 +150,5 @@ class HomeViewModelCheckTest {
             androidRelease = "13", sdkInt = 33, otaVersion = "MT2110_11.A.10_0100_202112132205",
             nvId = "10010111", oplusRom = "V13.0.0", displayId = "MT2110_11_A.10", regionMark = "CN",
         )
-
-        val EMPTY_STORE = object : BreakerStore {
-            override fun getLong(key: String, fallback: Long) = fallback
-            override fun getInt(key: String, fallback: Int) = fallback
-            override fun putLong(key: String, value: Long) = Unit
-            override fun putInt(key: String, value: Int) = Unit
-            override fun remove(keys: List<String>) = Unit
-        }
     }
 }

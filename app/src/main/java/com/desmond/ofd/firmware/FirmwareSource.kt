@@ -3,9 +3,8 @@ package com.desmond.ofd.firmware
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
- * Accepted firmware destinations for HTML results and credential-free mirror redirects. North
- * American builds come from `android.googleapis.com`; other `googleapis.com` hosts include
- * storage that anyone can rent.
+ * Accepted firmware destinations for credential-free mirror redirects. North American builds come
+ * from `android.googleapis.com`; other `googleapis.com` hosts include storage that anyone can rent.
  */
 internal fun isFirmwareDownloadUrl(candidate: String?): Boolean {
     val url = candidate?.trim()?.toHttpUrlOrNull() ?: return false
@@ -29,15 +28,15 @@ internal fun isFirmwareDownloadUrl(candidate: String?): Boolean {
 sealed interface FirmwareSource {
 
     /**
-     * An already-final URL with no way to renew it. Used by the danielspringer HTML fallback,
-     * whose pre-signed link can only be replaced by scraping the site again.
+     * An already-final URL with no way to renew it. The ones danielspringer lists for a few builds
+     * never expire, because they are not signed.
      */
     data class Direct(val url: String) : FirmwareSource
 
     /**
      * An OPPO `/downloadCheck` gate URL. Durable: each hit (with the anti-leech header) answers
      * with a redirect to a newly signed CDN link, so this can be re-resolved indefinitely.
-     * Used by realme-ota and by danielspringer's JSON API, which stores exactly such URLs.
+     * Used by realme-ota and by danielspringer, whose catalog stores exactly such URLs.
      */
     data class Gate(val gateUrl: String) : FirmwareSource
 

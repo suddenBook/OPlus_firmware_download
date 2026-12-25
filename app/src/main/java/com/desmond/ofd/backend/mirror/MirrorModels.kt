@@ -51,7 +51,7 @@ internal data class MirrorDownloadLinks(
 /** Resolved latest full-package metadata (no download URL yet — that is token-gated). */
 data class MirrorVersion(
     val deviceName: String,
-    /** Comparable display version, matches `DanielspringerResult.displayName`. */
+    /** Comparable display version, e.g. `PLK110_16.0.9.400(CN01)`. */
     val versionName: String,
     val otaVersion: String,
     val sizeBytes: Long,

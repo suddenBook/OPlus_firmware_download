@@ -44,15 +44,6 @@ size and MD5 metadata. The app resolves and probes the link, checks its size and
 any CDN checksum against the catalog, and retains the catalog MD5 for final file
 verification even when the CDN has no checksum header.
 
-The older HTML form is kept as a fallback for the rare model the API's catalog
-misses, but it is deliberately hard to reach. Scraping is what the site rate
-limits, and its rate limiting escalates from `429` to an IP-level block of the
-whole domain, which takes the API down with it. So the fallback runs only when
-the API answered and had nothing usable — never when the site could not be
-reached — and a persisted circuit breaker keeps it off after trouble.
-The fallback supports both the older page with a ready link and the current
-page that prepares the link through a second request in the same cookie session.
-
 ### Mirror
 
 An optional secondary source, configured through `local.properties` (or CI
@@ -140,10 +131,7 @@ MD5 comes from the catalog when available, or from the CDN checksum header.
 OPPO's China CDN exposes that header; the EU/global/India edges generally do not.
 If neither source supplies a checksum, the download completes unverified.
 
-`Copy URL` resolves and verifies a link when pressed. The countdown shown
-afterwards belongs to that copied link. Gate and Mirror downloads renew their
-own links; a terminal link from the HTML fallback needs a new firmware check
-after expiry.
+`Copy URL` resolves and verifies a link when pressed. The countdown shown afterwards belongs to that copied link. Gate and Mirror downloads renew their own links; the direct links that danielspringer.at lists for a few builds do not expire.
 
 That countdown varies between runs, which is expected. OPPO's gate signs a link
 for 10 minutes but caches and re-serves it for a few minutes before minting the
@@ -194,9 +182,7 @@ building and signing the APK:
 ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
 ```
 
-Tests replay the CN 404 and automatic-CDN response, the site's lazy HTML
-resolver, token expiry, and download cancellation. Robolectric integration tests
-write and hash complete 100 MiB files to check fallback, refresh, and truncation.
+Tests replay the CN 404 and automatic-CDN response, token expiry, and download cancellation. Robolectric integration tests write and hash complete 100 MiB files to check fallback, refresh, and truncation.
 
 Live checks are opt-in and require the normal Mirror build configuration:
 

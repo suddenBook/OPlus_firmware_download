@@ -30,22 +30,19 @@ class DanielspringerSourceTest {
         assertTrue(result is DanielspringerLookup.Failed)
     }
 
-    @Test fun a_model_listed_only_for_other_regions_fails_without_scraping_the_site() = runBlocking {
-        val scraper = DanielspringerClient(
-            OkHttpClient.Builder().addInterceptor { error("The site must not be scraped: ${it.request().url}") }.build(),
-        )
-        val result = source(cdnSize = SIZE, cdnMd5 = MD5, scraper = scraper).latest("PLK110", SaleRegion("EU"))
+    @Test fun a_model_listed_only_for_other_regions_fails_after_the_one_api_request() = runBlocking {
+        val result = source(cdnSize = SIZE, cdnMd5 = MD5).latest("PLK110", SaleRegion("EU"))
         assertTrue("$result", result is DanielspringerLookup.Failed)
         assertTrue("$result", (result as DanielspringerLookup.Failed).detail.contains("CN"))
+        assertEquals(listOf("/api/ota.php"), requestedPaths)
     }
 
-    private fun source(
-        cdnSize: Long,
-        cdnMd5: String?,
-        scraper: DanielspringerClient = DanielspringerClient(),
-    ): DanielspringerSource {
+    private val requestedPaths = mutableListOf<String>()
+
+    private fun source(cdnSize: Long, cdnMd5: String?): DanielspringerSource {
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
+            requestedPaths += request.url.encodedPath
             val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("OK")
             if (request.url.encodedPath == "/api/ota.php") {
                 response.code(200).body(
@@ -58,18 +55,7 @@ class DanielspringerSourceTest {
             }
             response.build()
         }.build()
-        return DanielspringerSource(
-            api = DanielspringerApi(httpClient = client),
-            scraper = scraper,
-            probe = FirmwareUrlProbe(client),
-            breaker = ScrapeBreaker(object : BreakerStore {
-                override fun getLong(key: String, fallback: Long) = fallback
-                override fun getInt(key: String, fallback: Int) = fallback
-                override fun putLong(key: String, value: Long) = Unit
-                override fun putInt(key: String, value: Int) = Unit
-                override fun remove(keys: List<String>) = Unit
-            }),
-        )
+        return DanielspringerSource(api = DanielspringerApi(httpClient = client), probe = FirmwareUrlProbe(client))
     }
 
     private companion object {

@@ -46,30 +46,23 @@ private data class DanielspringerApiResponse(
     val releases: List<DanielspringerRelease> = emptyList(),
 )
 
-/**
- * Outcome of an API query.
- *
- * The distinction that matters is [Unusable] versus [Unreachable]. The site answers persistent
- * scraping by escalating from 429 to an IP-level block of the entire domain — which takes the
- * API down with it. So a connection failure is precisely the signature of "stay away from this
- * host", the opposite of a reason to fall back to scraping it. Only [Unusable] — the server
- * answered, it just had nothing we could use — makes the HTML fallback worth attempting.
- */
+/** Outcome of an API query. */
 sealed interface DanielspringerApiResult {
     data class Found(val release: DanielspringerRelease) : DanielspringerApiResult
 
     /** The catalogue has the model, but only for other regions, whose builds must not stand in. */
     data class OtherRegionsOnly(val detail: String) : DanielspringerApiResult
+
+    /** The site answered, but with nothing the app can use. */
     data class Unusable(val detail: String) : DanielspringerApiResult
+
+    /** The site did not answer, or asks the app to stay away. */
     data class Unreachable(val detail: String) : DanielspringerApiResult
 }
 
 /**
- * Read-only client for danielspringer's public OTA API.
- *
- * Preferred over scraping the HTML form: it is a plain cacheable GET keyed by the model code the
- * app already has, it needs no session or POST, and it is the access path the site documents for
- * apps and scripts. The scrape survives only as a fallback for the rare model the API misses.
+ * Read-only client for danielspringer's public OTA API: a plain cacheable GET keyed by the model
+ * code the app already has. It is the access path the site documents for apps and scripts.
  */
 internal class DanielspringerApi(
     private val httpClient: OkHttpClient = defaultClient(),
@@ -128,14 +121,11 @@ internal class DanielspringerApi(
         try {
             httpClient.newCall(builder.build()).await().use { resp ->
                 when {
-                    // A 304 has no body. Returning that empty string would look like a parse
-                    // failure, which would classify as Unusable and send us to the scraper — the
-                    // one path that risks getting the whole domain blocked. Serve the cache.
+                    // A 304 has no body, so the saved answer is the one to use.
                     resp.code == 304 -> cached
                         ?.let { Fetched.Body(it.body) }
                         ?: Fetched.Failed(DanielspringerApiResult.Unusable("304 with nothing cached"))
 
-                    // Explicit back-off. Scraping now is what turns a soft limit into a hard ban.
                     resp.code in setOf(401, 403, 408, 429) || resp.code in 500..599 -> Fetched.Failed(
                         DanielspringerApiResult.Unreachable("site unavailable (HTTP ${resp.code})"),
                     )
@@ -157,8 +147,6 @@ internal class DanielspringerApi(
                 }
             }
         } catch (e: IOException) {
-            // Connect refused / reset / DNS failure / timeout. On this host that is what an
-            // IP-level block looks like, so it must not be read as "try the scraper instead".
             Fetched.Failed(
                 DanielspringerApiResult.Unreachable(
                     withoutLocalAddress(e.message ?: e::class.simpleName ?: "could not reach the site"),
