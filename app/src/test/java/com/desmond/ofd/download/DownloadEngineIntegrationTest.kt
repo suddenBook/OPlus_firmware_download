@@ -4,6 +4,7 @@ import android.net.Uri
 import com.desmond.ofd.download.DownloadEngine.Outcome
 import com.desmond.ofd.download.FakeCdn.Companion.GATE
 import com.desmond.ofd.firmware.LinkProblem
+import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -17,6 +18,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.File
+import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicInteger
 
 /** The whole way from a source's link to a document of the system. */
@@ -84,6 +86,29 @@ class DownloadEngineIntegrationTest {
         java.io.RandomAccessFile(target, "rw").use { it.setLength(TestFirmware.SIZE + 64) }
         assertEquals(Outcome.Complete, download(target, "https://example.org/file.zip"))
         TestFirmware.assertComplete(target)
+    }
+
+    @Test fun a_server_that_asks_for_an_absurd_wait_is_just_a_busy_one() = runBlocking {
+        val answers = AtomicInteger()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            exchange.responseHeaders.add("Retry-After", "99999999999")
+            exchange.sendResponseHeaders(503, -1)
+            exchange.close()
+            answers.incrementAndGet()
+        }
+        server.start()
+        try {
+            // With the connections of the app, because OkHttp reads such an answer itself, and would end the app.
+            val outcome = DownloadEngine.create().download(
+                "http://127.0.0.1:${server.address.port}/file.zip", documentOf(temporary.newFile()), transfer,
+                TestFirmware.SIZE, null,
+                giveUpAfterMs = { if (answers.get() < 2) DownloadEngine.GIVE_UP_AFTER_MS else 0 },
+            ) {}
+            assertEquals(Outcome.Stalled("HTTP 503"), outcome)
+        } finally {
+            server.stop(0)
+        }
     }
 
     @Test fun too_little_space_on_the_volume_leaves_the_document_alone() = runBlocking {

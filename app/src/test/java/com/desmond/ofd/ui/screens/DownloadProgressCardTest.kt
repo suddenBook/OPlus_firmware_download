@@ -2,7 +2,9 @@ package com.desmond.ofd.ui.screens
 
 import android.content.Context
 import android.net.Uri
+import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -13,11 +15,14 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.desmond.ofd.R
+import com.desmond.ofd.download.DownloadCoordinator.DownloadJob
 import com.desmond.ofd.download.DownloadFailure
 import com.desmond.ofd.download.DownloadParams
 import com.desmond.ofd.download.DownloadState
@@ -40,7 +45,14 @@ class DownloadProgressCardTest {
     @get:Rule val compose = createComposeRule()
     private val context: Context get() = RuntimeEnvironment.getApplication()
     private val pressed = mutableListOf<String>()
-    private var state by mutableStateOf<DownloadState>(DownloadState.Idle)
+    private var jobs by mutableStateOf(emptyList<DownloadJob>())
+
+    /** Of the only card, in tests that need no more than one. */
+    private var state: DownloadState
+        get() = jobs.single().state
+        set(value) {
+            jobs = listOf(DownloadJob("0", value))
+        }
 
     @Test fun a_screen_reader_hears_every_change_of_the_status_and_nothing_else() {
         show(DownloadState.Active(PARAMS, 1, 4, 1))
@@ -48,7 +60,7 @@ class DownloadProgressCardTest {
             DownloadState.Active(PARAMS, 2, 4, 1) to R.string.downloading,
             DownloadState.Paused(PARAMS, 2, 4, PauseReason.NO_NETWORK) to R.string.download_waiting_for_network,
             DownloadState.Paused(PARAMS, 2, 4, PauseReason.TIME_LIMIT) to R.string.download_paused,
-            DownloadState.Paused(PARAMS, 2, 4, PauseReason.MOBILE_DATA_ONLY) to R.string.download_waiting_for_wifi,
+            DownloadState.Paused(PARAMS, 2, 4, PauseReason.MOBILE_DATA_ONLY) to R.string.download_waiting_for_unmetered,
             DownloadState.Verifying(PARAMS, 1, 4) to R.string.verifying,
             DownloadState.Completed(PARAMS, FileCheck.VERIFIED) to R.string.download_complete_md5_verified,
             DownloadState.Completed(PARAMS, FileCheck.UNREADABLE) to R.string.download_complete_unreadable,
@@ -72,7 +84,144 @@ class DownloadProgressCardTest {
         compose.onNodeWithText("1.00 GiB / 4.00 GiB").assertIsDisplayed()
         compose.onAllNodesWithText(text(R.string.download_continue), substring = true).assertCountEquals(0)
         press(R.string.cancel)
+        press(R.string.download_delete_file)
         assertEquals(listOf("cancel"), pressed)
+    }
+
+    @Test fun cancelling_asks_first_and_names_what_would_be_lost() {
+        val states = PauseReason.entries.map { DownloadState.Paused(PARAMS, 3L shl 30, 4L shl 30, it) } +
+            DownloadState.Active(PARAMS, 3L shl 30, 4L shl 30, speedBps = 1)
+        for (state in states) {
+            show(state)
+            press(R.string.cancel)
+            compose.onNodeWithText(text(R.string.download_cancel_loss, "3.00 GiB")).assertIsDisplayed()
+            press(R.string.download_keep)
+            assertNoQuestion()
+            assertEquals(emptyList<String>(), pressed)
+
+            press(R.string.cancel)
+            press(R.string.download_delete_file)
+            assertNoQuestion()
+            assertEquals(listOf("cancel"), pressed)
+            pressed.clear()
+        }
+    }
+
+    @Test fun a_download_without_any_data_is_cancelled_at_once() {
+        for (state in listOf(
+            DownloadState.Active(PARAMS, 0, 4, speedBps = 0),
+            DownloadState.Paused(PARAMS, 0, 4, PauseReason.NO_NETWORK),
+        )) {
+            show(state)
+            press(R.string.cancel)
+            assertNoQuestion()
+            assertEquals(listOf("cancel"), pressed)
+            pressed.clear()
+        }
+    }
+
+    @Test fun the_question_follows_the_download_and_goes_when_nothing_is_left_to_cancel() {
+        show(DownloadState.Active(PARAMS, 1L shl 30, 4L shl 30, speedBps = 1))
+        press(R.string.cancel)
+        state = DownloadState.Paused(PARAMS, 2L shl 30, 4L shl 30, PauseReason.NO_NETWORK)
+        compose.onNodeWithText(text(R.string.download_cancel_loss, "2.00 GiB")).assertIsDisplayed()
+
+        state = DownloadState.Verifying(PARAMS, 1, 4)
+        assertNoQuestion()
+        // The first copy was damaged, and the second one is on its way.
+        state = DownloadState.Active(PARAMS, 1L shl 30, 4L shl 30, speedBps = 1, repeated = true)
+        assertNoQuestion()
+        assertEquals(emptyList<String>(), pressed)
+    }
+
+    @Test fun a_double_tap_on_continue_does_not_reach_the_cancel_button_that_takes_its_place() {
+        show(DownloadState.Paused(PARAMS, 3L shl 30, 4L shl 30, PauseReason.TIME_LIMIT))
+        press(R.string.download_continue)
+        state = DownloadState.Active(PARAMS, 3L shl 30, 4L shl 30, speedBps = 0)
+        compose.onNodeWithText(text(R.string.cancel)).performClick()
+        assertNoQuestion()
+        assertEquals(listOf("continue"), pressed)
+        press(R.string.cancel)
+        compose.onNodeWithText(text(R.string.download_cancel_question)).assertIsDisplayed()
+    }
+
+    @Test fun a_double_tap_on_cancel_answers_no_question() {
+        show(DownloadState.Active(PARAMS, 3L shl 30, 4L shl 30, speedBps = 1))
+        press(R.string.cancel)
+        // The question may have come up under the finger, with either of its buttons.
+        compose.onNodeWithText(text(R.string.download_delete_file)).performClick()
+        compose.onNodeWithText(text(R.string.download_keep)).performClick()
+        compose.onNodeWithText(text(R.string.download_cancel_question)).assertIsDisplayed()
+        assertEquals(emptyList<String>(), pressed)
+    }
+
+    @Test fun a_double_tap_does_not_reach_another_card_that_has_moved() {
+        val cards = listOf("a.zip", "b.zip").map { DownloadJob(it, DownloadState.Leftover(it, TARGET)) }
+        for (remaining in cards) {
+            jobs = cards
+            showCards()
+            compose.waitForIdle()
+            compose.mainClock.advanceTimeBy(1_000)
+            jobs = listOf(remaining)
+            compose.onNodeWithText(text(R.string.download_delete_file)).performClick()
+            assertEquals(emptyList<String>(), pressed)
+            press(R.string.download_delete_file)
+            assertEquals(1, pressed.size)
+            pressed.clear()
+        }
+    }
+
+    @Test fun a_double_tap_on_an_answer_does_not_reach_the_card_behind_the_question() {
+        for (answer in listOf(R.string.download_keep, R.string.download_delete_file)) {
+            jobs = listOf(
+                DownloadJob("0", DownloadState.Active(PARAMS, 3L shl 30, 4L shl 30, speedBps = 1)),
+                DownloadJob("1", DownloadState.Paused(PARAMS, 0, 4, PauseReason.MOBILE_DATA_ONLY)),
+            )
+            showCards()
+            compose.waitForIdle()
+            compose.mainClock.advanceTimeBy(1_000)
+            compose.onAllNodesWithText(text(R.string.cancel)).onFirst().performClick()
+            press(answer)
+            pressed.clear()
+            compose.onNodeWithText(text(R.string.download_continue_on_mobile_data)).performClick()
+            assertEquals(emptyList<String>(), pressed)
+        }
+    }
+
+    @Test fun a_question_left_open_does_not_come_back_for_a_download_that_has_ended() {
+        val running = DownloadState.Active(PARAMS, 3L shl 30, 4L shl 30, speedBps = 1)
+        // Not an observable state, because it changes while the activity is gone.
+        var download: DownloadState = running
+        val activity = StateRestorationTester(compose)
+        activity.setContent { MaterialTheme { Cards(listOf(DownloadJob("0", download))) } }
+        for (end in listOf(
+            DownloadState.Verifying(PARAMS, 1, 4),
+            DownloadState.Completed(PARAMS, FileCheck.VERIFIED),
+            DownloadState.Leftover("firmware.zip", TARGET),
+        )) {
+            press(R.string.cancel)
+            activity.emulateSavedInstanceStateRestore()
+            compose.onNodeWithText(text(R.string.download_cancel_question)).assertIsDisplayed()
+
+            download = end
+            activity.emulateSavedInstanceStateRestore()
+            assertNoQuestion()
+            download = running
+            activity.emulateSavedInstanceStateRestore()
+            assertNoQuestion()
+        }
+    }
+
+    @Test fun buttons_work_at_once_when_the_card_is_opened_and_when_it_only_loses_its_network() {
+        show(DownloadState.Paused(PARAMS, 0, 4, PauseReason.TIME_LIMIT))
+        compose.onNodeWithText(text(R.string.download_continue)).performClick()
+        assertEquals(listOf("continue"), pressed)
+
+        state = DownloadState.Active(PARAMS, 0, 4, speedBps = 0)
+        compose.mainClock.advanceTimeBy(1_000)
+        state = DownloadState.Paused(PARAMS, 0, 4, PauseReason.NO_NETWORK)
+        compose.onNodeWithText(text(R.string.cancel)).performClick()
+        assertEquals(listOf("continue", "cancel"), pressed)
     }
 
     @Test fun on_mobile_data_the_card_asks_before_it_goes_on() {
@@ -169,23 +318,32 @@ class DownloadProgressCardTest {
 
     private fun show(next: DownloadState) {
         state = next
-        if (isShown) return
-        isShown = true
-        compose.setContent {
-            MaterialTheme {
-                DownloadProgressCard(
-                    state = state,
-                    onCancel = { pressed += "cancel" },
-                    onContinue = { pressed += "continue" },
-                    onDismiss = { pressed += "dismiss" },
-                    onDeleteFile = { pressed += "delete" },
-                )
-            }
-        }
+        showCards()
     }
 
+    private fun showCards() {
+        if (isShown) return
+        isShown = true
+        compose.setContent { MaterialTheme { Cards(jobs) } }
+    }
+
+    @Composable
+    private fun Cards(jobs: List<DownloadJob>) = Column {
+        DownloadCards(
+            jobs = jobs,
+            onCancel = { pressed += "cancel" },
+            onContinue = { pressed += "continue" },
+            onDismiss = { pressed += "dismiss" },
+            onDeleteFile = { pressed += "delete" },
+        )
+    }
+
+    private fun assertNoQuestion() =
+        compose.onAllNodesWithText(text(R.string.download_cancel_question)).assertCountEquals(0)
+
     private fun press(label: Int, vararg args: Any) {
-        // Some buttons ignore a tap that comes right after they have appeared.
+        // Buttons ignore a tap that comes right after they have appeared.
+        compose.waitForIdle()
         compose.mainClock.advanceTimeBy(1_000)
         compose.onNodeWithText(text(label, *args)).performClick()
     }

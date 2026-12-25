@@ -14,7 +14,9 @@ import com.desmond.ofd.http.isTransient
 import com.desmond.ofd.http.parseContentRange
 import com.desmond.ofd.http.technicalDetail
 import com.desmond.ofd.http.toTrouble
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -45,16 +47,22 @@ import kotlin.random.Random
 
 /** What a download has achieved so far. It outlives the passes of the engine, and each pass continues from it. */
 internal class Transfer(
-    /** The document holds data of this download. What it held before is gone. */
-    @Volatile var started: Boolean = false,
+    /** The document holds a whole copy of the file, which this one overwrites in place. */
+    val replacesCopy: Boolean = false,
     /** Called once, right before the old content of the document is removed. */
     val onStart: () -> Unit = {},
 ) {
+    /** The document holds data of this download. What it held before is gone. */
+    @Volatile var started = replacesCopy
     @Volatile var segments: SegmentTable? = null
     /** Parts of the file were fetched on their own, so the server can do that. */
     @Volatile var usesRanges = false
     /** Every byte has reached the storage. */
     @Volatile var complete = false
+    /** The user wants the file no more, so its data need not reach the storage. */
+    @Volatile var isUnwanted = false
+    /** What the storage has reported. That is final, because it may also have lost data that it had accepted before. */
+    @Volatile var storageFailure: DownloadFailure? = null
     /** The checksum the CDN names for the file. */
     @Volatile var cdnMd5: String? = null
     @Volatile var etag: String? = null
@@ -79,7 +87,7 @@ data class DownloadProgress(
  *  3. Let up to [MAX_CONNECTIONS] workers fetch the segments. They share one file descriptor and
  *     use positional writes, because some providers behave poorly when the same document is opened
  *     for writing many times.
- *  4. Wait until everything has reached the storage.
+ *  4. Wait until everything has reached the storage. A pass that is interrupted does the same.
  *
  * Broken connections, busy servers and expired links are dealt with inside the pass. Each worker
  * waits and tries again on its own, and none of them stops the others. The pass ends early when the
@@ -154,6 +162,8 @@ internal class DownloadEngine(
     ) {
         private val urls = UrlHolder(sourceUrl, ::waitForSource, nowMs, ::verify)
         private val calls: MutableSet<Call> = ConcurrentHashMap.newKeySet()
+        /** The pass is ending, and its connections are being closed. */
+        @Volatile private var isClosing = false
         /** Workers that are busy with the storage at this moment. */
         private val writing = AtomicInteger()
         @Volatile private lateinit var link: FirmwareUrlProbeResult.Success
@@ -162,6 +172,9 @@ internal class DownloadEngine(
         private var refusedSince = 0L
         private var refusedAt = NOT_REFUSED
         private var linksWithoutRanges = 0
+        /** When the server began to answer with another tag, and how much was on disk then. Guarded by [transfer]. */
+        private var otherTagSince = 0L
+        private var otherTagAt = NOT_REFUSED
 
         suspend fun run() {
             urls.refresh(seenGeneration = 0)
@@ -173,7 +186,13 @@ internal class DownloadEngine(
             withContext(workerDispatcher) {
                 target.openForWriting().use { file ->
                     if (!transfer.started) requireRoom(file, table.totalSize)
-                    fetchAll(table, file, ranged)
+                    try {
+                        fetchAll(table, file, ranged)
+                    } catch (e: CancellationException) {
+                        // Some phones accept data they have no room for, and admit it only here, and only once.
+                        if (transfer.started && !transfer.isUnwanted) whileWriting { file.sync() }
+                        throw e
+                    }
                     whileWriting { file.sync() }
                     transfer.complete = true
                 }
@@ -216,10 +235,12 @@ internal class DownloadEngine(
 
         private suspend fun fetchAll(table: SegmentTable, file: TargetWriter, ranged: Boolean) = coroutineScope {
             // A worker that is blocked in a read does not notice that it was cancelled, until its socket is closed.
-            launch(Dispatchers.Default) {
+            // Undispatched, because a coroutine that is cancelled before it has begun would close nothing.
+            launch(Dispatchers.Default, CoroutineStart.UNDISPATCHED) {
                 try {
                     awaitCancellation()
                 } finally {
+                    isClosing = true
                     calls.forEach(Call::cancel)
                 }
             }
@@ -289,6 +310,8 @@ internal class DownloadEngine(
             if (ranged) request.header("Range", "bytes=$start-$end")
             val call = httpClient.newCall(request.build())
             calls += call
+            // Its worker may not have been told of the end yet, and then nobody else closes this one.
+            if (isClosing) call.cancel()
             try {
                 call.await().use { response ->
                     if (response.code != if (ranged) 206 else 200) throw HttpException(response.toTrouble())
@@ -315,13 +338,24 @@ internal class DownloadEngine(
 
         /**
          * Without a checksum nothing would show that the parts of the file belong to different
-         * versions, so then they must at least carry the same tag.
+         * versions, so then they must at least carry the same tag as the first one. Some server may have
+         * its own idea of the tag, so another one matters only when nothing else arrives any more.
          */
         private fun requireSameFile(response: Response) {
             if (expectedMd5 != null || transfer.cdnMd5 != null) return
             val tag = response.header("ETag") ?: return
-            val first = synchronized(transfer) { transfer.etag ?: tag.also { transfer.etag = it } }
-            if (tag != first) throw DownloadFailedException(DownloadFailure.FileReplaced)
+            synchronized(transfer) {
+                val first = transfer.etag ?: tag.also { transfer.etag = it }
+                if (tag == first) return
+                val written = transfer.written
+                if (written != otherTagAt) {
+                    otherTagAt = written
+                    otherTagSince = nowMs()
+                } else if (nowMs() - otherTagSince >= REFUSAL_HOLDS_MS) {
+                    throw DownloadFailedException(DownloadFailure.FileReplaced)
+                }
+            }
+            throw IOException("Another ETag")
         }
 
         private fun store(
@@ -334,16 +368,21 @@ internal class DownloadEngine(
             start(file)
             file.write(buffer, count, segment.position)
             val written = table.advance(segment, count)
-            // Some phones accept data they have no room for, and admit it only when the file is synced at the end.
-            if (written / LOOK_EVERY_BYTES != (written - count) / LOOK_EVERY_BYTES && file.isStorageFull()) {
+            // Data that does not fit may be accepted all the same, so this looks for itself now and then.
+            val isTimeToLook = written / LOOK_EVERY_BYTES != (written - count) / LOOK_EVERY_BYTES
+            if (isTimeToLook && !transfer.replacesCopy && file.isStorageFull()) {
                 throw DownloadFailedException(DownloadFailure.Storage(StorageTrouble.FULL, "no free space left"))
             }
         }
 
+        /** Nobody hears the exception of a pass that is being stopped, so [transfer] remembers a failure as well. */
         private inline fun whileWriting(block: () -> Unit) {
             writing.incrementAndGet()
             try {
                 block()
+            } catch (e: DownloadFailedException) {
+                transfer.storageFailure = e.failure
+                throw e
             } finally {
                 writing.decrementAndGet()
             }
@@ -377,8 +416,9 @@ internal class DownloadEngine(
                     if (held == buffer.size || nowMs() >= writeAt) flush()
                 }
             } finally {
-                // A cancelled download that has not written anything yet must not begin with it now.
-                if (transfer.started || currentCoroutineContext().isActive) flush()
+                // A cancelled download that has not written anything yet must not begin with it now. The connections
+                // may have been closed before their workers were told why.
+                if (transfer.started || !isClosing && currentCoroutineContext().isActive) flush()
             }
         }
 
@@ -485,6 +525,12 @@ internal class DownloadEngine(
                 // sharing one congestion window. HTTP/1.1 gives one TCP per request — OPPO CDN throttles
                 // ~0.5 MiB/s per connection, so per-chunk parallelism scales aggregate throughput.
                 .protocols(listOf(Protocol.HTTP_1_1))
+                // OkHttp evaluates this header itself, and a number it cannot hold would end the app.
+                .addNetworkInterceptor { chain ->
+                    val response = chain.proceed(chain.request())
+                    val isAbsurd = response.header("Retry-After").orEmpty().run { length > 9 && all(Char::isDigit) }
+                    if (isAbsurd) response.newBuilder().removeHeader("Retry-After").build() else response
+                }
                 .connectionPool(ConnectionPool(MAX_CONCURRENT_CALLS * 2, 5, TimeUnit.MINUTES))
                 .connectTimeout(15, TimeUnit.SECONDS)
                 // Also limits the TLS handshake and the wait for an answer. A new connection continues

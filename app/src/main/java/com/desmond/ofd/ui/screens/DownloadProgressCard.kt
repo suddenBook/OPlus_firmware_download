@@ -10,7 +10,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -19,12 +21,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipEntry
@@ -47,10 +44,7 @@ import com.desmond.ofd.download.PauseReason
 import com.desmond.ofd.download.StorageTrouble
 import com.desmond.ofd.firmware.LinkProblem
 import com.desmond.ofd.http.RequestTrouble
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-
-private const val BUTTON_GUARD_MS = 700L
 
 /** Single-card download UI bound to [DownloadCoordinator]'s state flow. */
 @Composable
@@ -81,6 +75,23 @@ fun DownloadProgressCard(
     }
 }
 
+/** Cancelling deletes the file, and with it perhaps hours of downloading. */
+@Composable
+internal fun CancelQuestion(bytesAtStake: Long, onKeep: () -> Unit, onDelete: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onKeep,
+        title = { Text(stringResource(R.string.download_cancel_question)) },
+        text = { Text(stringResource(R.string.download_cancel_loss, formatBytesShort(bytesAtStake))) },
+        confirmButton = {
+            TextButton(
+                onClick = onDelete,
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            ) { Text(stringResource(R.string.download_delete_file)) }
+        },
+        dismissButton = { TextButton(onClick = onKeep) { Text(stringResource(R.string.download_keep)) } },
+    )
+}
+
 /**
  * What the download is doing right now. This is one element for all states, because a screen reader
  * announces only what changes within an element. The progress below it changes far too often for that.
@@ -104,7 +115,7 @@ private fun StatusTitle(state: DownloadState) {
                     is DownloadState.Active, DownloadState.Idle -> R.string.downloading
                     is DownloadState.Paused -> when (state.reason) {
                         PauseReason.NO_NETWORK -> R.string.download_waiting_for_network
-                        PauseReason.MOBILE_DATA_ONLY -> R.string.download_waiting_for_wifi
+                        PauseReason.MOBILE_DATA_ONLY -> R.string.download_waiting_for_unmetered
                         PauseReason.TIME_LIMIT, PauseReason.NO_DATA -> R.string.download_paused
                     }
                     is DownloadState.Verifying -> R.string.verifying
@@ -162,13 +173,6 @@ private fun PausedContent(state: DownloadState.Paused, onContinue: () -> Unit, o
 
     if (state.repeated) RepetitionNote()
 
-    // The button changes its meaning together with the reason. A double tap must not end up allowing mobile data.
-    var isReady by remember(state.reason) { mutableStateOf(false) }
-    LaunchedEffect(state.reason) {
-        delay(BUTTON_GUARD_MS)
-        isReady = true
-    }
-
     Spacer(Modifier.height(16.dp))
     // Without a network there is nothing the user could continue with.
     if (state.reason != PauseReason.NO_NETWORK) {
@@ -176,7 +180,6 @@ private fun PausedContent(state: DownloadState.Paused, onContinue: () -> Unit, o
             if (state.reason == PauseReason.MOBILE_DATA_ONLY) R.string.download_continue_on_mobile_data
             else R.string.download_continue,
             onContinue,
-            enabled = isReady,
         )
         Spacer(Modifier.height(8.dp))
     }
@@ -296,8 +299,8 @@ private fun Note(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun WideButton(@StringRes label: Int, onClick: () -> Unit, enabled: Boolean = true) {
-    Button(onClick = onClick, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = enabled) {
+private fun WideButton(@StringRes label: Int, onClick: () -> Unit) {
+    Button(onClick = onClick, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
         Text(stringResource(label))
     }
 }

@@ -5,12 +5,15 @@ import com.desmond.ofd.download.FakeCdn.Companion.GATE
 import com.desmond.ofd.download.FakeCdn.Companion.hang
 import com.desmond.ofd.download.FakeCdn.Companion.range
 import com.desmond.ofd.firmware.LinkProblem
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -30,6 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.CoroutineContext
 import kotlin.random.Random
 
 /** What the engine does when something goes wrong half way. */
@@ -105,6 +109,15 @@ class DownloadEngineRecoveryTest {
             assertEquals("the others were not disturbed", 1, cdn.ranges.count { it.first == start })
         }
         assertEquals("the server's own waiting time is respected", 10, time.pauses.count { it >= 7_000 })
+    }
+
+    @Test fun the_other_parts_arrive_while_one_is_refused() = runBlocking {
+        val quarter = TestFirmware.SIZE / 4
+        cdn.intercept = {
+            if (it.range()!!.first == 2 * quarter && cdn.served.get() < 3 * quarter) cdn.error(it, 503) else null
+        }
+        assertEquals(Outcome.Complete, download(engine = engineInFastMotion(100)))
+        assertServedOnce()
     }
 
     @Test fun a_worker_that_was_told_to_wait_does_not_hold_up_a_complete_file() = runBlocking {
@@ -209,8 +222,7 @@ class DownloadEngineRecoveryTest {
             assertEquals(trouble, ((download(transfer) as Outcome.Failed).failure as DownloadFailure.Storage).trouble)
             val requests = cdn.requests.size
             delay(50)
-            assertEquals("no request after the error", requests, cdn.requests.size)
-            assertTrue("nothing was tried again", time.pauses.isEmpty())
+            assertEquals("nothing is tried again", requests, cdn.requests.size)
         }
     }
 
@@ -304,19 +316,56 @@ class DownloadEngineRecoveryTest {
     @Test fun parts_of_different_files_are_never_joined_without_a_checksum() = runBlocking {
         checksum = null
         cdn.checksum = null
-        cdn.tag = "\"first\""
+        val replaced = AtomicBoolean()
+        cdn.tag = { if (replaced.get()) "\"second\"" else "\"first\"" }
         cdn.beforePiece = { _, _ ->
-            if (cdn.served.get() > TestFirmware.SIZE / 2 && cdn.tag == "\"first\"") {
-                cdn.tag = "\"second\""
+            if (cdn.served.get() > TestFirmware.SIZE / 2 && replaced.compareAndSet(false, true)) {
                 throw IOException("Connection reset")
             }
         }
         assertEquals(Outcome.Failed(DownloadFailure.FileReplaced), download())
     }
 
+    @Test fun a_single_answer_with_another_tag_costs_nothing() = runBlocking {
+        checksum = null
+        cdn.checksum = null
+        val broken = AtomicBoolean()
+        val odd = AtomicBoolean()
+        cdn.beforePiece = { _, _ ->
+            if (cdn.served.get() > TestFirmware.SIZE / 2 && broken.compareAndSet(false, true)) {
+                throw IOException("Connection reset")
+            }
+        }
+        // One of the servers has its own idea of the tag.
+        cdn.tag = { if (broken.get() && odd.compareAndSet(false, true)) "\"other\"" else "\"first\"" }
+        assertEquals(Outcome.Complete, download())
+        assertTrue(odd.get())
+        TestFirmware.assertComplete(target.file)
+        assertServedOnce()
+    }
+
+    @Test fun another_tag_ends_nothing_while_other_connections_deliver() = runBlocking {
+        checksum = null
+        cdn.checksum = null
+        val quarter = TestFirmware.SIZE / 4
+        // The first quarter breaks off, and is then served only with another tag. The others go on for five minutes.
+        val broken = AtomicBoolean()
+        cdn.beforePiece = { position, _ ->
+            if (position == 1 * MIB && broken.compareAndSet(false, true)) throw IOException("Connection reset")
+            if (position >= quarter && position % (256 * 1024) == 0L) time.advance(1_000)
+        }
+        cdn.tag = {
+            val isOdd = broken.get() && it.range()!!.first in 1 until quarter && cdn.served.get() < 3 * quarter
+            if (isOdd) "\"other\"" else "\"first\""
+        }
+        val engine = DownloadEngine(cdn.client, cdn.client, Dispatchers.IO, time::nowMs, pause = { delay(1) })
+        assertEquals(Outcome.Complete, download(engine = engine))
+        TestFirmware.assertComplete(target.file)
+    }
+
     @Test fun with_a_checksum_the_tags_do_not_matter() = runBlocking {
         val tags = AtomicInteger()
-        cdn.intercept = { cdn.tag = "\"${tags.incrementAndGet()}\""; null }
+        cdn.tag = { "\"${tags.incrementAndGet()}\"" }
         assertEquals(Outcome.Complete, download())
     }
 
@@ -517,6 +566,48 @@ class DownloadEngineRecoveryTest {
         assertTrue("what had arrived was kept", transfer.written >= 4 * MIB - 4 * DownloadEngine.BUFFER_BYTES)
     }
 
+    @Test fun blocked_connections_are_closed_although_the_engine_had_no_time_to_prepare_for_it() = runBlocking {
+        cdn.beforePiece = { _, call -> hang(call) }
+        // Everything that is not a connection has to wait, as on a busy phone.
+        val isBusy = AtomicBoolean(true)
+        repeat(Runtime.getRuntime().availableProcessors() + 2) {
+            launch(Dispatchers.Default) { while (isActive && isBusy.get()) Thread.sleep(1) }
+        }
+        val job = CoroutineScope(Dispatchers.IO).launch { download() }
+        withTimeout(10_000) { while (cdn.ranges.size < 4) delay(5) }
+        delay(100)
+        job.cancel()
+        isBusy.set(false)
+        withTimeout(5_000) { job.join() }
+    }
+
+    @Test fun a_connection_that_begins_while_the_others_are_being_closed_is_closed_as_well() = runBlocking {
+        // The first worker waits for a busy server, and the others hang in their connections.
+        cdn.intercept = {
+            if (it.range()!!.first == 0L && it.range() != 0L..0L) cdn.error(it, 429, retryAfter = 60) else null
+        }
+        cdn.beforePiece = { _, call -> hang(call) }
+        val job = CoroutineScope(Dispatchers.Default).launch { download(engine = engineThatEndsSlowly()) }
+        withTimeout(10_000) { while (cdn.ranges.size < 4) delay(5) }
+        delay(100)
+        withTimeout(5_000) { job.cancelAndJoin() }
+    }
+
+    @Test fun the_old_content_survives_a_cancel_that_ends_the_connections_first() = runBlocking {
+        target.file.writeText("old content")
+        cdn.intercept = {
+            if (it.range()!!.first == 0L && it.range() != 0L..0L) cdn.error(it, 429, retryAfter = 60) else null
+        }
+        // All others have received a little, which is still in memory.
+        cdn.beforePiece = { position, call -> if (position % (TestFirmware.SIZE / 4) >= 64 * 1024) hang(call) }
+        val job = CoroutineScope(Dispatchers.Default).launch { download(engine = engineThatEndsSlowly()) }
+        withTimeout(10_000) { while (cdn.served.get() < 3 * 64 * 1024) delay(5) }
+        delay(100)
+        withTimeout(5_000) { job.cancelAndJoin() }
+        assertFalse(transfer.started)
+        assertEquals("old content".length.toLong(), target.file.length())
+    }
+
     @Test fun a_fatal_error_does_not_wait_for_blocked_connections() = runBlocking {
         val fail = AtomicBoolean()
         cdn.beforePiece = { position, call -> if (position >= TestFirmware.SIZE / 4) hang(call) else if (position > 5 * MIB) fail.set(true) }
@@ -578,6 +669,20 @@ class DownloadEngineRecoveryTest {
         nowMs = { System.nanoTime() / 1_000_000 * factor },
         pause = { delay(it / factor) },
     )
+
+    /**
+     * Word of the end reaches a worker that waits for a busy server, and takes a while to get to the
+     * next one. In the meantime all connections are closed.
+     */
+    private fun engineThatEndsSlowly(): DownloadEngine {
+        val slow = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (context[Job]?.isCancelled == true) Thread.sleep(200)
+                Dispatchers.IO.dispatch(context, block)
+            }
+        }
+        return DownloadEngine(cdn.client, cdn.client, slow, pause = { if (it >= 60_000) awaitCancellation() else delay(1) })
+    }
 
     /** From then on the first link is refused, and the connections that use it break. */
     private fun expireFirstLinkAfter(bytes: Long) {

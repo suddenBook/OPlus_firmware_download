@@ -40,7 +40,7 @@ import java.util.UUID
  *    same document.
  *
  * Every download alternates between waiting and passes of the [DownloadEngine]. A pass is stopped
- * when the network is gone, when only mobile data is left for a download that began without it, or
+ * when the network is gone, when only a metered one is left for a download that began on another, or
  * when Android ends the foreground service. The next pass continues with what is still missing. A
  * complete file is then verified, which needs no network.
  */
@@ -57,7 +57,12 @@ class DownloadCoordinator internal constructor(
     private val doubtfulNetworkRetryMs: Long = 5 * 60_000L,
     dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
-    data class DownloadJob(val id: String, val state: DownloadState)
+    data class DownloadJob(
+        val id: String,
+        val state: DownloadState,
+        /** The user knows how it ended or why it stopped, so no notification has to tell it once more. */
+        val isOldNews: Boolean = false,
+    )
 
     private val engine by lazy(createEngine)
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -78,7 +83,7 @@ class DownloadCoordinator internal constructor(
         val target = targetFor(request.targetUri)
         val md5 = md5OrNull(request.expectedMd5)
         lateinit var work: Deferred<DownloadState>
-        @Volatile var transfer = newTransfer(started = false)
+        @Volatile var transfer = newTransfer(replacesCopy = false)
 
         /** What the cards show. It has the real name of the document as soon as that is known. */
         @Volatile var params = request
@@ -99,7 +104,8 @@ class DownloadCoordinator internal constructor(
         @Volatile var bytesChecked: Long? = null
         @Volatile var repeated = false
 
-        fun newTransfer(started: Boolean) = Transfer(started, onStart = { records.put(record(started = true)) })
+        fun newTransfer(replacesCopy: Boolean) =
+            Transfer(replacesCopy, onStart = { records.put(record(started = true)) })
         fun record(started: Boolean) =
             DownloadRecords.Record(id, params.targetUri.toString(), params.displayName, started || replacesLeftover)
 
@@ -146,7 +152,14 @@ class DownloadCoordinator internal constructor(
         entries[entry.id] = entry
         // The new download takes over the document. Whatever older cards say about it no longer holds.
         val outdated = _jobs.value.filterValues { it.state.describes(params.targetUri) }
-        _jobs.update { it - outdated.keys + (entry.id to DownloadJob(entry.id, entry.state())) }
+        // The last notification has told how the others ended, unless some are still running. And whoever starts
+        // the same firmware again knows that it failed. The size tells that, because the name on a card is the file's.
+        val isAllTold = _jobs.value.values.none { it.state.isRunning }
+        fun isKnown(old: DownloadState) =
+            isAllTold || old is DownloadState.Failed && old.params.expectedSize == params.expectedSize
+        _jobs.update {
+            (it - outdated.keys).asOldNews(::isKnown) + (entry.id to DownloadJob(entry.id, entry.state()))
+        }
         try {
             startService()
         } catch (e: RuntimeException) {
@@ -173,12 +186,14 @@ class DownloadCoordinator internal constructor(
     fun cancel(id: String) {
         val entry = synchronized(this) { entries[id] } ?: return
         remove(id)
+        entry.transfer.isUnwanted = true
         entry.work.cancel()
     }
 
     /** Continues a paused download. If it was paused for its costs, this allows them. */
+    @Synchronized
     fun resume(id: String) {
-        val entry = synchronized(this) { entries[id] } ?: return
+        val entry = entries[id] ?: return
         val paused = _jobs.value[id]?.state as? DownloadState.Paused ?: return
         try {
             startService()
@@ -188,6 +203,8 @@ class DownloadCoordinator internal constructor(
         }
         if (paused.reason == PauseReason.MOBILE_DATA_ONLY) entry.mobileDataAllowed.value = true
         entry.stopped.value = null
+        // The button is next to the cards of all others.
+        _jobs.update { jobs -> jobs.asOldNews { true } }
         publish(entry)
     }
 
@@ -237,9 +254,14 @@ class DownloadCoordinator internal constructor(
     private suspend fun transfer(entry: Entry): DownloadState? {
         awaitNetwork(entry)
         val blocked = combine(network, entry.mobileDataAllowed, entry.stopped) { state, _, stopped ->
-            stopped != null || entry.obstacleOn(state) != null
+            // The card follows right away, because a slow storage may hold up the end of the pass.
+            entry.obstacle = entry.obstacleOn(state)
+            publish(entry)
+            stopped != null || entry.obstacle != null
         }
         val before = entry.transfer.written
+        // The network the engine has been patient with. By the time the pass is over, there may be a better one.
+        var tried = entry.connection
         val outcome = runUnless(blocked) {
             engine.download(
                 sourceUrl = entry.params.sourceUrl,
@@ -248,8 +270,9 @@ class DownloadCoordinator internal constructor(
                 expectedSize = entry.params.expectedSize,
                 expectedMd5 = entry.md5,
                 giveUpAfterMs = {
+                    tried = entry.connection
                     // A login page never delivers anything. A network that did deserves the full patience.
-                    val isTrusted = entry.connection.validated || entry.transfer.written > before
+                    val isTrusted = tried.validated || entry.transfer.written > before
                     if (isTrusted) DownloadEngine.GIVE_UP_AFTER_MS else DOUBTFUL_NETWORK_LIMIT_MS
                 },
                 onProgress = {
@@ -258,23 +281,21 @@ class DownloadCoordinator internal constructor(
                 },
             )
         }
+        // Also when the pass was only interrupted. No other one could fill gaps that nobody knows.
+        entry.transfer.storageFailure?.let { return DownloadState.Failed(entry.params, it) }
         when (outcome) {
             null, DownloadEngine.Outcome.Complete -> Unit
             is DownloadEngine.Outcome.Failed -> return DownloadState.Failed(entry.params, outcome.failure)
-            is DownloadEngine.Outcome.Stalled -> {
-                // The state on which the engine's patience was based.
-                val connection = entry.connection
-                when {
-                    // Connected, but probably not to the internet. A change there is what the download waits for.
-                    // Where Android cannot tell, there may be none, so it also tries again now and then.
-                    !connection.validated -> {
-                        entry.obstacle = PauseReason.NO_NETWORK
-                        publish(entry)
-                        withTimeoutOrNull(doubtfulNetworkRetryMs) { network.first { it != connection } }
-                    }
-                    entry.transfer.written > 0 -> entry.stopped.value = PauseReason.NO_DATA
-                    else -> return DownloadState.Failed(entry.params, DownloadFailure.NoData(outcome.detail))
+            is DownloadEngine.Outcome.Stalled -> when {
+                // Connected, but probably not to the internet. A change there is what the download waits for.
+                // Where Android cannot tell, there may be none, so it also tries again now and then.
+                !tried.validated -> {
+                    entry.obstacle = PauseReason.NO_NETWORK
+                    publish(entry)
+                    withTimeoutOrNull(doubtfulNetworkRetryMs) { network.first { it != tried } }
                 }
+                entry.transfer.written > 0 -> entry.stopped.value = PauseReason.NO_DATA
+                else -> return DownloadState.Failed(entry.params, DownloadFailure.NoData(outcome.detail))
             }
         }
         return null
@@ -302,7 +323,7 @@ class DownloadCoordinator internal constructor(
                 entry.repeated = true
                 entry.mobileDataAllowed.value = false
                 entry.progress = DownloadProgress(0L, entry.progress.totalBytes)
-                entry.transfer = entry.newTransfer(started = true)
+                entry.transfer = entry.newTransfer(replacesCopy = true)
                 null
             }
         }
@@ -346,10 +367,7 @@ class DownloadCoordinator internal constructor(
     /** Runs [block], but stops it as soon as [blocked] turns true. Then the result is null. */
     private suspend fun <T : Any> runUnless(blocked: Flow<Boolean>, block: suspend () -> T): T? = coroutineScope {
         val work = async { block() }
-        val guard = launch {
-            blocked.first { it }
-            work.cancel()
-        }
+        val guard = launch { blocked.collect { if (it) work.cancel() } }
         try {
             work.await()
         } catch (_: CancellationException) {
@@ -424,13 +442,20 @@ class DownloadCoordinator internal constructor(
         _jobs.update { it + (record.id to DownloadJob(record.id, state)) }
     }
 
-    private fun publish(entry: Entry) = _jobs.update {
-        if (entry.id in it) it + (entry.id to DownloadJob(entry.id, entry.state())) else it
-    }
+    private fun publish(entry: Entry) = show(entry.id, entry.state())
 
     /** Changes a card, but never brings back one that the user has removed. */
-    private fun show(id: String, state: DownloadState) =
-        _jobs.update { if (id in it) it + (id to DownloadJob(id, state)) else it }
+    private fun show(id: String, state: DownloadState) = _jobs.update {
+        val job = it[id] ?: return@update it
+        // A stopped download may still store its last bytes. Only when it goes on or ends is that news again.
+        val oldReason = (job.state as? DownloadState.Paused)?.reason
+        val isStillStopped = state is DownloadState.Paused && state.reason == oldReason
+        it + (id to DownloadJob(id, state, job.isOldNews && isStillStopped))
+    }
+
+    private fun Map<String, DownloadJob>.asOldNews(isKnown: (DownloadState) -> Boolean) = mapValues { (_, job) ->
+        if (!job.state.isRunning && isKnown(job.state)) job.copy(isOldNews = true) else job
+    }
 
     private fun remove(id: String) {
         _jobs.update { it - id }

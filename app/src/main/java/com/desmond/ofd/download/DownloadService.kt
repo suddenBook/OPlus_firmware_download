@@ -26,8 +26,6 @@ import kotlinx.coroutines.launch
 class DownloadService : LifecycleService() {
 
     private var observerJob: Job? = null
-    /** Downloads that were over before this service started. Their result is old news. */
-    private var earlier = emptySet<String>()
     private var isStopping = false
     private val wakeLock by lazy {
         getSystemService(PowerManager::class.java)
@@ -38,10 +36,6 @@ class DownloadService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         DownloadNotifications.ensureChannel(this)
-        if (observerJob == null) {
-            earlier = allDownloads().filter { it.state is DownloadState.Completed || it.state is DownloadState.Failed }
-                .map { it.id }.toSet()
-        }
         startInForeground(DownloadNotifications.build(applicationContext, downloads()))
         if (observerJob?.isActive != true) {
             observerJob = lifecycleScope.launch {
@@ -82,10 +76,9 @@ class DownloadService : LifecycleService() {
         }
     }
 
-    private fun allDownloads() = DownloadCoordinator.get(this).jobs.value.values
-
     /** What the notification is about. Files left behind by an earlier run have a card, but no download. */
-    private fun downloads() = allDownloads().filter { it.id !in earlier && it.state !is DownloadState.Leftover }
+    private fun downloads() = DownloadCoordinator.get(this).jobs.value.values
+        .filter { !it.isOldNews && it.state !is DownloadState.Leftover }
 
     @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
     override fun onTimeout(startId: Int, fgsType: Int) {

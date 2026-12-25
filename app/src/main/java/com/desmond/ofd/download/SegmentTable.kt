@@ -18,6 +18,8 @@ internal class SegmentTable(val totalSize: Long, count: Int) {
         @Volatile var written = 0L
             internal set
         internal var claimed = false
+        /** How often a worker has tried since the last byte arrived. */
+        internal var attempts = 0
 
         /** Where the next byte goes. */
         val position get() = start + written
@@ -34,11 +36,16 @@ internal class SegmentTable(val totalSize: Long, count: Int) {
         private set
     val isComplete get() = written == totalSize
 
-    /** An unfinished segment for a worker without one, or null when there is nothing left to do. */
+    /**
+     * An unfinished segment for a worker without one, or null when there is nothing left to do. One
+     * that the server refuses again and again does not keep the others waiting.
+     */
     @Synchronized
     fun claim(): Segment? {
-        val segment = segments.firstOrNull { !it.claimed && it.missing > 0 } ?: takeOverHalf() ?: return null
+        val free = segments.filter { !it.claimed && it.missing > 0 }.minByOrNull { it.attempts }
+        val segment = free ?: takeOverHalf() ?: return null
         segment.claimed = true
+        segment.attempts++
         return segment
     }
 
@@ -68,6 +75,7 @@ internal class SegmentTable(val totalSize: Long, count: Int) {
     fun advance(segment: Segment, count: Int): Long {
         check(count <= segment.missing) { "${count - segment.missing} bytes too many" }
         segment.written += count
+        segment.attempts = 0
         written += count
         return written
     }

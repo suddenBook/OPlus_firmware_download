@@ -61,7 +61,10 @@ enum class PauseReason {
     /** Continues as soon as there is a network. */
     NO_NETWORK,
 
-    /** Began without costs, and now only mobile data is left. Continues with Wi-Fi, or when the user allows it. */
+    /**
+     * Began without costs, and now only a metered network is left, mostly mobile data. Continues on
+     * one that is not, or when the user allows it.
+     */
     MOBILE_DATA_ONLY,
 
     /** Android limits how long a download may run in the background. Only the user can continue it. */

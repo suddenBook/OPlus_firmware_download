@@ -64,14 +64,17 @@
     <string name="eta_seconds">剩餘 %1$d 秒</string>
 
     <string name="download_waiting_for_network">正在等待網路</string>
-    <string name="download_waiting_for_wifi">正在等待 Wi-Fi</string>
+    <string name="download_waiting_for_unmetered">正在等待非計量付費的網路</string>
     <string name="download_paused">已暫停</string>
     <string name="download_paused_no_network">網路恢復後會自動繼續下載。</string>
-    <string name="download_paused_mobile_data">目前只有行動數據、熱點等計量付費的網路可用。恢復 Wi-Fi 後會自動繼續下載。</string>
+    <string name="download_paused_mobile_data">目前只有行動數據、熱點等計量付費的網路可用，下載可能會產生費用。連上非計量付費的網路（例如家中的 Wi-Fi）後，會自動繼續下載。</string>
     <string name="download_paused_time_limit">Android 限制了應用程式在背景下載的時間。已下載的內容都會保留。</string>
     <string name="download_paused_no_data">已有 10 分鐘沒有收到任何資料。已下載的內容都會保留。</string>
     <string name="download_continue">繼續</string>
     <string name="download_continue_on_mobile_data">使用行動數據繼續下載</string>
+    <string name="download_cancel_question">要取消這項下載嗎？</string>
+    <string name="download_cancel_loss">已下載的 %1$s 內容將被刪除。</string>
+    <string name="download_keep">保留</string>
     <string name="download_stalled">沒有收到資料，正在重試…</string>
     <string name="download_repeated">第一次下載的檔案已損毀，正在重新下載。</string>
     <string name="download_complete_unreadable">下載完成，但無法驗證檔案。檔案可能已被移動或刪除。</string>
@@ -93,7 +96,7 @@
     <string name="download_error_wrong_checksum">下載的檔案已損毀：MD5 不相符。</string>
     <string name="download_error_file_replaced">下載期間伺服器上的檔案發生了變化，請重新下載。</string>
     <string name="download_error_unexpected">發生未預期的錯誤，下載已停止。</string>
-    <string name="download_notification_mobile_data">正在等待 Wi-Fi。如需使用行動數據，請開啟應用程式。</string>
+    <string name="download_notification_mobile_data">此為計量付費網路。請開啟應用程式繼續。</string>
     <string name="download_notification_open_app">已暫停。請開啟應用程式繼續下載。</string>
     <string name="download_needs_attention">需要處理</string>
 

@@ -2,6 +2,7 @@ package com.desmond.ofd.download
 
 import android.app.Notification
 import android.content.Context
+import android.content.res.Configuration
 import android.net.Uri
 import com.desmond.ofd.R
 import org.junit.Assert.assertEquals
@@ -12,6 +13,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.util.Locale
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
@@ -40,6 +42,17 @@ class DownloadNotificationsTest {
         assertEquals(context.getString(R.string.download_notification_open_app), textFor(completed, failed, stopped))
         assertEquals(context.getString(R.string.notification_some_failed), textFor(completed, failed))
         assertEquals(context.getString(R.string.download_complete), textFor(completed))
+    }
+
+    @Test fun nobody_is_told_to_wait_for_wifi_while_a_hotspot_provides_one() {
+        for (language in listOf("en", "zh-Hans-CN", "zh-Hant-TW")) {
+            val configuration = Configuration(context.resources.configuration)
+            configuration.setLocale(Locale.forLanguageTag(language))
+            val texts = context.createConfigurationContext(configuration)
+            for (id in listOf(R.string.download_waiting_for_unmetered, R.string.download_notification_mobile_data)) {
+                assertFalse(texts.getString(id), "Wi-Fi" in texts.getString(id))
+            }
+        }
     }
 
     @Test fun the_tab_is_marked_when_something_depends_on_the_user() {

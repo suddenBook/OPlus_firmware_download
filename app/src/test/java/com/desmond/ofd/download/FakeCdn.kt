@@ -44,7 +44,7 @@ internal class FakeCdn(private val size: Long = TestFirmware.SIZE) {
     /** Runs before each piece of a body, given its position. An exception breaks the connection. */
     @Volatile var beforePiece: (position: Long, call: Call) -> Unit = { _, _ -> }
     @Volatile var checksum: String? = TestFirmware.md5
-    @Volatile var tag: String? = null
+    @Volatile var tag: (Request) -> String? = { null }
     @Volatile var supportsRanges = true
     var statesLength = true
 
@@ -77,7 +77,7 @@ internal class FakeCdn(private val size: Long = TestFirmware.SIZE) {
             .apply {
                 if (range != null) header("Content-Range", "bytes ${part.first}-${part.last}/$size")
                 checksum?.let { header("x-amz-meta-filemd5", it) }
-                tag?.let { header("ETag", it) }
+                tag(request)?.let { header("ETag", it) }
             }
             .body(body(part, call)).build()
     }

@@ -52,6 +52,18 @@ class SegmentTableTest {
         assertEquals(30L, table.written)
     }
 
+    @Test fun a_part_that_brings_nothing_does_not_keep_the_others_waiting() {
+        val table = SegmentTable(totalSize = 30, count = 3)
+        // The server refuses whatever it is asked for, and each worker lets go before the next one comes.
+        val tried = List(3) { table.claim()!!.also(table::release) }
+        assertEquals(listOf(0L, 10L, 20L), tried.map { it.start })
+        assertSame("then it is the first one's turn again", tried[0], table.claim())
+
+        table.advance(tried[0], 1)
+        table.release(tried[0])
+        assertSame("a part that has begun to arrive goes on", tried[0], table.claim())
+    }
+
     @Test fun an_idle_worker_takes_over_half_of_what_the_slowest_one_has_left() {
         val table = SegmentTable(totalSize = 20 * MIB, count = 2)
         val fast = table.claim()!!

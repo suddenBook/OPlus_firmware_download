@@ -64,14 +64,17 @@
     <string name="eta_seconds">%1$ds left</string>
 
     <string name="download_waiting_for_network">Waiting for a network</string>
-    <string name="download_waiting_for_wifi">Waiting for Wi-Fi</string>
+    <string name="download_waiting_for_unmetered">Waiting for an unmetered network</string>
     <string name="download_paused">Paused</string>
     <string name="download_paused_no_network">The download continues as soon as there is a connection.</string>
-    <string name="download_paused_mobile_data">Only a metered connection is available, such as mobile data or a hotspot. The download continues by itself once Wi-Fi is back.</string>
+    <string name="download_paused_mobile_data">Only a metered connection is available, such as mobile data or a hotspot, where data may cost money. The download continues by itself on a network that is not metered, such as Wi-Fi at home.</string>
     <string name="download_paused_time_limit">Android limits how long an app may download in the background. Everything downloaded so far is kept.</string>
     <string name="download_paused_no_data">Nothing has arrived for 10 minutes. Everything downloaded so far is kept.</string>
     <string name="download_continue">Continue</string>
     <string name="download_continue_on_mobile_data">Continue on mobile data</string>
+    <string name="download_cancel_question">Cancel this download?</string>
+    <string name="download_cancel_loss">The %1$s downloaded so far will be deleted.</string>
+    <string name="download_keep">Keep</string>
     <string name="download_stalled">No data is arriving. Trying again…</string>
     <string name="download_repeated">The first copy was damaged. Downloading it once more.</string>
     <string name="download_complete_unreadable">Download complete, but the file could not be checked. It may have been moved or deleted.</string>
@@ -93,7 +96,7 @@
     <string name="download_error_wrong_checksum">The downloaded file was damaged: its MD5 did not match.</string>
     <string name="download_error_file_replaced">The file changed on the server during the download. Start again.</string>
     <string name="download_error_unexpected">The download stopped because of an unexpected error.</string>
-    <string name="download_notification_mobile_data">Waiting for Wi-Fi. Open the app to use mobile data instead.</string>
+    <string name="download_notification_mobile_data">Metered network. Open the app to continue.</string>
     <string name="download_notification_open_app">Paused. Open the app to continue.</string>
     <string name="download_needs_attention">Needs your attention</string>
 
