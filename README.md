@@ -53,7 +53,8 @@ The app reads these values from the phone it runs on:
 - `ro.vendor.oplus.regionmark`
 - `ro.oplus.image.my_region.type`
 - `ro.product.model` and the Android version, in case the others do not name the model code or the ColorOS version
-- `ro.vendor.oplus.market.enname` or `ro.vendor.oplus.market.name`, for the screen, the report, and the suggested file name
+- `ro.product.brand`, to recognize phones of other makers
+- `ro.vendor.oplus.market.enname` or `ro.vendor.oplus.market.name`, for the screen, the report, and the suggested file name; without either, the Home screen shows `ro.product.manufacturer`
 
 The region mark names the region the firmware was built for; if it is missing, the region type does, and then the NV ID. If none of them names a region, the app asks neither source and says so, because a guess could offer another region's build. The Home screen shows the installed version and the region.
 

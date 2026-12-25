@@ -11,7 +11,8 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: true
+  # Stopping a run while it publishes could leave a release without its APK.
+  cancel-in-progress: false
 
 jobs:
   release:
@@ -142,11 +143,18 @@ jobs:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
           set -euo pipefail
+          # A published version keeps its APK. Later commits need a version number of their own.
+          tagged="$(git ls-remote origin "refs/tags/$TAG" | cut -f1)"
+          if [[ -n "$tagged" && "$tagged" != "$GITHUB_SHA" ]]; then
+            echo "::notice::$TAG is already published. Raise versionCode and versionName to publish this commit."
+            exit 0
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" \
               --target "$GITHUB_SHA" \
               --title "$TAG" \
               --notes-file release-notes.md \
+              --draft=false \
               --latest
             gh release upload "$TAG" app-release.apk --clobber
           else
