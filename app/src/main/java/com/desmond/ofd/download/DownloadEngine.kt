@@ -63,7 +63,7 @@ class DownloadEngine(
             .filter { it.request().tag() == downloadId }
             .forEach(Call::cancel)
         callsByDownload[downloadId]?.forEach { call ->
-            runCatching { call.cancel() }
+            val _ = runCatching { call.cancel() }
         }
     }
 
@@ -354,8 +354,7 @@ class DownloadEngine(
                     val expectedBytes = contentRange.length
                     val buf = ByteArray(BUFFER_SIZE)
                     var bytesRead = 0L
-                    val body = resp.body ?: throw IOException("Chunk ${chunk.index}: empty response body")
-                    body.byteStream().use { input ->
+                    resp.body.byteStream().use { input ->
                         while (true) {
                             currentCoroutineContext().ensureActive()
                             val n = input.read(buf)
@@ -431,7 +430,7 @@ class DownloadEngine(
                 if (!resp.isSuccessful) {
                     return@withContext DownloadOutcome.HttpError(resp.code, resp.message)
                 }
-                val responseSize = resp.body?.contentLength() ?: -1L
+                val responseSize = resp.body.contentLength()
                 validateFirmwareSize(responseSize, knownSize)?.let { problem ->
                     return@withContext DownloadOutcome.IoError(formatMessage("single download size", targetUri, problem))
                 }
@@ -454,10 +453,7 @@ class DownloadEngine(
                             var totalRead = 0L
                             var lastReportBytes = 0L
                             var lastReportTime = System.currentTimeMillis()
-                            val body = resp.body ?: return@withContext DownloadOutcome.IoError(
-                                formatMessage("single download body", targetUri, "empty response body"),
-                            )
-                            body.byteStream().use { input ->
+                            resp.body.byteStream().use { input ->
                                 while (true) {
                                     currentCoroutineContext().ensureActive()
                                     val n = input.read(buf)
@@ -538,7 +534,6 @@ class DownloadEngine(
                 calls -= call
                 calls.takeIf { it.isNotEmpty() }
             }
-            Unit
         }
     }
 

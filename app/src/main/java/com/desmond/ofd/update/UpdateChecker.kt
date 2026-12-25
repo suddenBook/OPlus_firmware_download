@@ -51,9 +51,7 @@ object UpdateChecker {
                 if (!resp.isSuccessful) {
                     return@withContext Result.Failed("HTTP ${resp.code}")
                 }
-                val body = resp.body?.string()
-                    ?: return@withContext Result.Failed("Empty response")
-                val release = json.decodeFromString<GitHubRelease>(body)
+                val release = json.decodeFromString<GitHubRelease>(resp.body.string())
                 if (release.draft || release.prerelease) {
                     return@withContext Result.UpToDate(currentVersion)
                 }

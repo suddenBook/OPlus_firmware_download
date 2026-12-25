@@ -49,7 +49,7 @@ class DanielspringerClient(
             .build()
         val html = client.newCall(req).await().use { resp ->
             if (!resp.isSuccessful) throw DanielspringerHttpException(resp.code)
-            resp.body?.string().orEmpty()
+            resp.body.string()
         }
         DanielspringerCatalog.parse(html)
     }
@@ -87,7 +87,7 @@ class DanielspringerClient(
             .build()
         val resultHtml = client.newCall(postReq).await().use { resp ->
             if (!resp.isSuccessful) throw DanielspringerHttpException(resp.code)
-            resp.body?.string().orEmpty()
+            resp.body.string()
         }
 
         val parsed = ResultParser.parseResultHtml(resultHtml, versionIndex)
@@ -128,7 +128,7 @@ class DanielspringerClient(
         return client.newCall(request).await().use { response ->
             if (!response.isSuccessful) throw DanielspringerHttpException(response.code)
             val result = runCatching {
-                json.decodeFromString<LazyResolution>(response.body?.string().orEmpty())
+                json.decodeFromString<LazyResolution>(response.body.string())
             }.getOrElse { throw IOException("Site returned an invalid link response", it) }
             if (!result.ok || !ResultParser.looksLikeFirmwareUrl(result.url)) {
                 throw IOException("Site could not prepare a firmware download link")

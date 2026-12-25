@@ -91,7 +91,7 @@ internal class FirmwareUrlProbe(
             }
             resp.isSuccessful -> {
                 val cl = resp.header("Content-Length")?.toLongOrNull()
-                    ?: resp.body?.contentLength()?.takeIf { it >= 0 }
+                    ?: resp.body.contentLength().takeIf { it >= 0 }
                     ?: return failure("Missing Content-Length")
                 // OPPO's downloadCheck gate returns HTTP 200 with a tiny JSON body
                 // (~49 B) like {"body":null,"errMsg":"2306","responseCode":2306} when

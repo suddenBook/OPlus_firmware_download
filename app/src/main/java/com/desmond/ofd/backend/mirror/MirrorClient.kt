@@ -315,7 +315,7 @@ class MirrorClient(
                 if (BuildConfig.DEBUG) Log.w(TAG, "$method $apiPath -> HTTP ${resp.code}")
                 throw MirrorHttpException(resp.code)
             }
-            val raw = resp.body?.string().orEmpty()
+            val raw = resp.body.string()
             if (resp.header("x-encrypted-data") == "true") {
                 val k = resp.header("x-encryption-key") ?: return@withContext null
                 val iv = resp.header("x-encryption-iv") ?: return@withContext null

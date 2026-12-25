@@ -12,12 +12,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.ContentCopy
-import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
@@ -39,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -118,7 +113,7 @@ fun ResultCard(
                     onClick = onDownloadClick,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
                 ) {
-                    Icon(Icons.Outlined.Download, contentDescription = null)
+                    Icon(painterResource(R.drawable.ic_download), contentDescription = null)
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.download_with_size, formatBytes(winnerOutcome.sizeBytes)))
                 }
@@ -153,7 +148,7 @@ fun ResultCard(
                             strokeWidth = 2.dp,
                         )
                     } else {
-                        Icon(Icons.Outlined.ContentCopy, contentDescription = null)
+                        Icon(painterResource(R.drawable.ic_content_copy), contentDescription = null)
                     }
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(if (copying) R.string.copy_url_working else R.string.copy_url))
@@ -230,7 +225,7 @@ private fun Md5Row(md5: String?, onCopy: (String) -> Unit) {
         }
         Spacer(Modifier.width(8.dp))
         Icon(
-            imageVector = Icons.Outlined.ContentCopy,
+            painter = painterResource(R.drawable.ic_content_copy),
             contentDescription = stringResource(R.string.copy_md5),
             tint = MaterialTheme.colorScheme.primary,
             modifier = Modifier.size(20.dp),
@@ -256,7 +251,7 @@ private fun ExpiryRow(expiresAt: Long, modifier: Modifier = Modifier) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
-            imageVector = if (isExpired) Icons.Outlined.ErrorOutline else Icons.Outlined.Schedule,
+            painter = painterResource(if (isExpired) R.drawable.ic_error_outline else R.drawable.ic_schedule),
             contentDescription = null,
             tint = color,
             modifier = Modifier.size(16.dp),
@@ -308,13 +303,13 @@ private fun BackendRow(label: String, outcome: BackendOutcome, isWinner: Boolean
     Row(verticalAlignment = Alignment.CenterVertically) {
         when (outcome) {
             is BackendOutcome.Success -> Icon(
-                imageVector = Icons.Outlined.CheckCircle,
+                painter = painterResource(R.drawable.ic_check_circle),
                 contentDescription = null,
                 tint = if (isWinner) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(18.dp),
             )
             is BackendOutcome.Failure, BackendOutcome.NotAttempted -> Icon(
-                imageVector = Icons.Outlined.ErrorOutline,
+                painter = painterResource(R.drawable.ic_error_outline),
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.outline,
                 modifier = Modifier.size(18.dp),
@@ -388,7 +383,7 @@ private fun NoResultsBlock(
         },
         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
     ) {
-        Icon(Icons.Outlined.ContentCopy, contentDescription = null)
+        Icon(painterResource(R.drawable.ic_content_copy), contentDescription = null)
         Spacer(Modifier.width(8.dp))
         Text(label)
     }

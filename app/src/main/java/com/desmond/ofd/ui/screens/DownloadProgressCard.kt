@@ -10,10 +10,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.ContentCopy
-import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
@@ -29,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -135,7 +132,7 @@ private fun CompletedContent(state: DownloadState.Completed, onDismiss: () -> Un
     val md5Bad = state.md5Matches == false
     Row(verticalAlignment = Alignment.CenterVertically) {
         Icon(
-            imageVector = if (md5Bad) Icons.Outlined.ErrorOutline else Icons.Outlined.CheckCircle,
+            painter = painterResource(if (md5Bad) R.drawable.ic_error_outline else R.drawable.ic_check_circle),
             contentDescription = null,
             tint = if (md5Bad) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
         )
@@ -167,7 +164,7 @@ private fun FailedContent(state: DownloadState.Failed, onDismiss: () -> Unit) {
     val copyErrorDetails = stringResource(R.string.copy_error_details)
     Row(verticalAlignment = Alignment.CenterVertically) {
         Icon(
-            imageVector = Icons.Outlined.ErrorOutline,
+            painter = painterResource(R.drawable.ic_error_outline),
             contentDescription = null,
             tint = MaterialTheme.colorScheme.error,
         )
@@ -197,7 +194,7 @@ private fun FailedContent(state: DownloadState.Failed, onDismiss: () -> Unit) {
         },
         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
     ) {
-        Icon(Icons.Outlined.ContentCopy, contentDescription = null)
+        Icon(painterResource(R.drawable.ic_content_copy), contentDescription = null)
         Spacer(Modifier.width(8.dp))
         Text(copyErrorDetails)
     }

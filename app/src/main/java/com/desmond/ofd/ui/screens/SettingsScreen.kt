@@ -14,10 +14,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.OpenInNew
-import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
@@ -26,6 +22,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.ListItemShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -37,7 +35,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
@@ -84,7 +84,7 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
     var showReleaseDialog by remember { mutableStateOf<UpdateUiState.Newer?>(null) }
 
     fun open(url: String) {
-        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, url.toUri())) }
+        val _ = runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, url.toUri())) }
     }
 
     fun setLanguage(tag: String) {
@@ -160,10 +160,9 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
             SectionHeader(stringResource(R.string.info_about))
             ElevatedCard(Modifier.fillMaxWidth()) {
                 Column {
-                    ListItem(
-                        headlineContent = { Text(stringResource(R.string.app_version)) },
-                        supportingContent = { Text(BuildConfig.VERSION_NAME) },
-                    )
+                    ListItem(supportingContent = { Text(BuildConfig.VERSION_NAME) }, shapes = rowShapes()) {
+                        Text(stringResource(R.string.app_version))
+                    }
                     HorizontalDivider()
                     UpdateRow(state = updateState, onCheck = ::checkForUpdate)
                     HorizontalDivider()
@@ -219,18 +218,20 @@ private fun LanguageCard(selectedTag: String, onSelect: (String) -> Unit) {
 @Composable
 private fun LanguageRow(option: LanguageOption, selected: Boolean, onClick: () -> Unit) {
     ListItem(
-        headlineContent = { Text(stringResource(option.labelRes)) },
         trailingContent = {
             if (selected) {
                 Icon(
-                    imageVector = Icons.Outlined.Check,
+                    painter = painterResource(R.drawable.ic_check),
                     contentDescription = stringResource(R.string.state_selected),
                     tint = MaterialTheme.colorScheme.primary,
                 )
             }
         },
         modifier = Modifier.clickable(onClick = onClick),
-    )
+        shapes = rowShapes(),
+    ) {
+        Text(stringResource(option.labelRes))
+    }
 }
 
 @Composable
@@ -243,7 +244,6 @@ private fun UpdateRow(state: UpdateUiState, onCheck: () -> Unit) {
         is UpdateUiState.Failed -> stringResource(R.string.info_check_failed, state.message) to MaterialTheme.colorScheme.error
     }
     ListItem(
-        headlineContent = { Text(stringResource(R.string.info_check_for_updates)) },
         supportingContent = {
             Text(subtitle, color = subtitleColor)
         },
@@ -255,40 +255,48 @@ private fun UpdateRow(state: UpdateUiState, onCheck: () -> Unit) {
                 )
             } else {
                 Icon(
-                    imageVector = Icons.Outlined.Refresh,
+                    painter = painterResource(R.drawable.ic_refresh),
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
                 )
             }
         },
         modifier = Modifier.clickable(enabled = state !is UpdateUiState.Checking, onClick = onCheck),
-    )
+        shapes = rowShapes(),
+    ) {
+        Text(stringResource(R.string.info_check_for_updates))
+    }
 }
 
 @Composable
 private fun LinkRow(title: String, subtitle: String, onClick: () -> Unit) {
     ListItem(
-        headlineContent = { Text(title) },
         supportingContent = { Text(subtitle) },
         trailingContent = {
             Icon(
-                imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                painter = painterResource(R.drawable.ic_open_in_new),
                 contentDescription = stringResource(R.string.open_externally),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         },
         modifier = Modifier.clickable(onClick = onClick),
-    )
+        shapes = rowShapes(),
+    ) {
+        Text(title)
+    }
 }
 
 /** A backend row with nowhere to link to. */
 @Composable
 private fun PlainRow(title: String, subtitle: String) {
-    ListItem(
-        headlineContent = { Text(title) },
-        supportingContent = { Text(subtitle) },
-    )
+    ListItem(supportingContent = { Text(subtitle) }, shapes = rowShapes()) {
+        Text(title)
+    }
 }
+
+/** Rows touch each other and the edges of their card, so they keep square corners. */
+@Composable
+private fun rowShapes(): ListItemShapes = ListItemDefaults.shapes(shape = RectangleShape)
 
 @Composable
 private fun SectionHeader(text: String) {

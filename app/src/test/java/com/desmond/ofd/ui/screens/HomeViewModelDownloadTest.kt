@@ -46,7 +46,7 @@ class HomeViewModelDownloadTest {
         assertEquals(DownloadStart.Started("queued-id"), result)
         assertEquals(0, networkCalls)
         assertSame(check, queued!!.diagnostics!!.check)
-        assertEquals(selected.md5, queued!!.expectedMd5)
+        assertEquals(selected.md5, queued.expectedMd5)
     }
 
     @Test fun service_start_failure_is_reported_to_the_ui() {

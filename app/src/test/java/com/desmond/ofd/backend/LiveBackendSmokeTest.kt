@@ -87,7 +87,7 @@ class LiveBackendSmokeTest {
             http.newCall(request).await().use { response ->
                 assertEquals("range request", 206, response.code)
                 assertEquals("bytes $start-$end/$size", response.header("Content-Range"))
-                val bytes = response.body!!.bytes()
+                val bytes = response.body.bytes()
                 assertEquals(SAMPLE_BYTES, bytes.size.toLong())
                 if (start == 0L) assertTrue("ZIP signature", bytes.take(4) == listOf<Byte>(0x50, 0x4b, 0x03, 0x04))
             }

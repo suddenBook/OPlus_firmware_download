@@ -74,7 +74,7 @@ internal object FirmwareDownloadGate {
 
         if (resp.isSuccessful) {
             val contentLength = resp.header("Content-Length")?.toLongOrNull()
-                ?: resp.body?.contentLength()?.takeIf { it >= 0 }
+                ?: resp.body.contentLength().takeIf { it >= 0 }
             val rejectionCode = if (contentLength != null && contentLength in 1..MAX_REJECTION_BODY_BYTES) {
                 decodeRejectionCode(resp)
             } else {

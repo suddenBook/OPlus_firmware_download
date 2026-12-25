@@ -161,7 +161,7 @@ object DownloadCoordinator {
         // Best-effort: if there are no other active downloads, evict idle pooled sockets
         // so the OS network indicator clears quickly. Active calls were closed above.
         if (coroutineJobs.entries.none { (otherId, otherJob) -> otherId != id && otherJob.isActive }) {
-            runCatching { httpClient.connectionPool.evictAll() }
+            val _ = runCatching { httpClient.connectionPool.evictAll() }
         }
         if (job == null) {
             params?.let { p -> appContext?.let { ctx -> deletePartialFile(ctx, p.targetUri) } }
@@ -324,7 +324,7 @@ object DownloadCoordinator {
         val resolver = context.contentResolver
         val deleted = runCatching { resolver.delete(uri, null, null) }.getOrDefault(0)
         if (deleted <= 0) {
-            runCatching { DocumentsContract.deleteDocument(resolver, uri) }
+            val _ = runCatching { DocumentsContract.deleteDocument(resolver, uri) }
         }
     }
 

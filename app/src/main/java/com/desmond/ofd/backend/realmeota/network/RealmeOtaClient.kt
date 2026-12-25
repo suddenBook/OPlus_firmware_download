@@ -47,7 +47,7 @@ class RealmeOtaClient(
 
         return response.use { r ->
             val body = try {
-                r.body?.string().orEmpty()
+                r.body.string()
             } catch (e: IOException) {
                 // A network drop mid-body must not escape and crash the enclosing check.
                 return@use OtaResult.NetworkError(e)

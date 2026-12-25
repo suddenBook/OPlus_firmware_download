@@ -134,7 +134,7 @@ internal class DanielspringerApi(
                     )
 
                     resp.isSuccessful -> {
-                        val text = resp.body?.string().orEmpty()
+                        val text = resp.body.string()
                         if (text.isBlank()) {
                             Fetched.Failed(DanielspringerApiResult.Unusable("API returned an empty body"))
                         } else {

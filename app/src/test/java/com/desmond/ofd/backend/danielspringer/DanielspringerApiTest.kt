@@ -49,7 +49,7 @@ class DanielspringerApiTest {
             json(req, plk110Json)
         }.latest("PLK110", Region.CN)
         assertTrue("expected a model filter, got: $seen", seen!!.contains("model=PLK110"))
-        assertTrue("expected latest=1, got: $seen", seen!!.contains("latest=1"))
+        assertTrue("expected latest=1, got: $seen", seen.contains("latest=1"))
     }
 
     @Test fun prefers_the_release_matching_our_region() = runBlocking {

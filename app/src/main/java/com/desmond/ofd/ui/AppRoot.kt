@@ -5,6 +5,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.navigation.NavHostController
 import androidx.navigation.NavOptionsBuilder
@@ -33,7 +34,7 @@ fun AppRoot() {
                     selected = current == dest,
                     onClick = { navigateToDestination(navController, dest) },
                     icon = {
-                        Icon(dest.icon, contentDescription = stringResource(dest.labelRes))
+                        Icon(painterResource(dest.iconRes), contentDescription = stringResource(dest.labelRes))
                     },
                     label = { Text(stringResource(dest.labelRes)) },
                 )
