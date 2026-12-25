@@ -36,7 +36,7 @@ sealed interface FirmwareSource {
     /**
      * An OPPO `/downloadCheck` gate URL. Durable: each hit (with the anti-leech header) answers
      * with a redirect to a newly signed CDN link, so this can be re-resolved indefinitely.
-     * Used by realme-ota and by danielspringer, whose catalog stores exactly such URLs.
+     * Used by realme-ota and by danielspringer, whose catalog mostly stores such URLs.
      */
     data class Gate(val gateUrl: String) : FirmwareSource
 

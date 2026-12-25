@@ -34,15 +34,14 @@ Website: https://roms.danielspringer.at/index.php?view=ota
 Queried through the site's public JSON API:
 
 ```text
-GET /api/ota.php?model=<MODEL>&latest=1
+GET /api/ota.php?model=<MODEL>
 ```
 
-The `model` filter takes the bare model code, such as `CPH2797`, without the region suffix that the product name of some phones carries. Only a release for the phone's own region is offered; if the catalog lists the model for other regions only, the app says so. Responses are cached by `ETag` and revalidated with `If-None-Match`.
+The `model` filter takes the bare model code, such as `CPH2797`, without the region suffix that the product name of some phones carries. Only a release for the phone's own region is offered; if the catalog lists the model for other regions only, the app says so. Among those releases the highest version wins, and between equal versions the later build. The site's own `latest=1` filter is not used, because it keeps one build per device label and region, and a label can cover several models. An answer is reused for as long as the site's `Cache-Control` header allows, five minutes at present, and is then confirmed by its `ETag` with `If-None-Match`.
 
-The API returns a `source_url` — an OPPO `/downloadCheck` gate URL — and optional
-size and MD5 metadata. The app resolves and probes the link, checks its size and
-any CDN checksum against the catalog, and retains the catalog MD5 for final file
-verification even when the CDN has no checksum header.
+A timeout, a lost connection or a server error is retried once after a short pause. `403` and `429` are never retried, because the site answers persistence by blocking the address. After one of them the app does not ask the site again until the time in `Retry-After` has passed, or for five minutes if the site names no time, and for one hour at most. A check in the meantime repeats the refusal.
+
+The API returns a `source_url` — an OPPO `/downloadCheck` gate URL, or for a few builds a direct link — and optional size and MD5 metadata. The app resolves and probes the link, checks its size and any CDN checksum against the catalog, and retains the catalog MD5 for final file verification even when the CDN has no checksum header.
 
 ### Mirror
 

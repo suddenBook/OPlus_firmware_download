@@ -101,14 +101,54 @@ class HomeViewModelCheckTest {
         assertEquals(0, realmeOtaRequests.size + danielspringerRequests.size + mirrorRequests.size)
     }
 
-    /** Runs a whole check against fake servers and returns the state it ends in. */
-    private fun check(snapshot: DeviceSnapshot): HomeUiState {
+    @Test fun a_build_for_another_region_is_not_offered_and_the_regions_are_named() {
+        val catalog = """{"count":2,"releases":[
+            {"model":"CPH2797","region":"ID","version":"CPH2797_17.0.2.300(EX01)","source_url":"https://example.org/id.zip"},
+            {"model":"CPH2797","region":"TW","version":"CPH2797_17.0.0.100(EX01)","source_url":"https://example.org/tw.zip"}]}"""
+        val state = check(FIND_X9_EU, catalog) as HomeUiState.Result
+
+        assertEquals(null, state.winner)
+        val message = (state.danielspringer as BackendOutcome.Failure).message.toString()
+        for (expected in listOf("CPH2797", "EU", "ID, TW")) assertTrue("$message should name $expected", expected in message)
+    }
+
+    @Test fun a_danielspringer_build_reaches_the_screen_with_the_facts_a_download_needs() {
+        val state = check(FIND_X9_EU, """{"count":1,"releases":[$FIND_X9_BUILD]}""") as HomeUiState.Result
+
+        val build = state.danielspringer as BackendOutcome.Success
+        assertEquals("CPH2797_17.0.0.100(EX01)", build.versionName)
+        assertEquals("CPH2797_11.A.34_1340_202610181151", build.realOtaVersion)
+        assertEquals(FirmwareSource.Direct("https://example.org/eu.zip"), build.source)
+        assertEquals(FIND_X9_SIZE, build.sizeBytes)
+        assertEquals("9d3a6e1fb2753dda399ae165d06824ab", build.md5)
+        assertEquals("2026-10-01", build.securityPatch)
+    }
+
+    @Test fun each_danielspringer_failure_has_its_own_text() {
+        for ((catalog, text) in listOf(
+            """{"count":0,"releases":[]}""" to R.string.backend_error_model_not_in_catalog,
+            "<html>maintenance</html>" to R.string.backend_error_content,
+            null to R.string.backend_error_network,
+            """{"count":1,"releases":[${FIND_X9_BUILD.replace("$FIND_X9_SIZE", "1")}]}""" to R.string.backend_error_download_link_unverified,
+        )) {
+            val state = check(FIND_X9_EU, catalog) as HomeUiState.Result
+            val message = (state.danielspringer as BackendOutcome.Failure).message
+            assertEquals("$catalog", text, (message as BackendMessage.Resource).resId)
+        }
+    }
+
+    /** Runs a whole check against fake servers and returns the state it ends in. A null [catalog] is a refusal. */
+    private fun check(snapshot: DeviceSnapshot, catalog: String? = """{"count":0,"releases":[]}"""): HomeUiState {
         val application = RuntimeEnvironment.getApplication()
         val viewModel = HomeViewModel(
             application,
             realmeOtaSource = realmeOta,
             danielspringerSource = DanielspringerSource(
-                api = DanielspringerApi(client(danielspringerRequests) { """{"count":0,"releases":[]}""" }),
+                api = DanielspringerApi(client(danielspringerRequests, code = if (catalog == null) 403 else 200) { catalog.orEmpty() }),
+                probe = FirmwareUrlProbe(OkHttpClient.Builder().addInterceptor { chain ->
+                    Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(206).message("")
+                        .header("Content-Range", "bytes 0-0/$FIND_X9_SIZE").body("x".toResponseBody()).build()
+                }.build()),
             ),
             mirrorClient = MirrorClient(
                 application, baseUrl = "https://mirror.test", key = "fixture-key", userAgent = "fixture-agent",
@@ -131,14 +171,19 @@ class HomeViewModelCheckTest {
         }
     }
 
-    private fun client(seen: MutableList<Request>, answer: () -> String): OkHttpClient =
+    private fun client(seen: MutableList<Request>, code: Int = 200, answer: () -> String): OkHttpClient =
         OkHttpClient.Builder().addInterceptor { chain ->
             seen += chain.request()
-            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(code).message("")
                 .body(answer().toResponseBody()).build()
         }.build()
 
     private companion object {
+        const val FIND_X9_SIZE = 9156563614L
+        const val FIND_X9_BUILD = """{"model":"CPH2797","region":"EU","version":"CPH2797_17.0.0.100(EX01)",
+            "ota_version":"CPH2797_11.A.34_1340_202610181151","security_patch":"2026-10-01",
+            "source_url":"https://example.org/eu.zip","size":$FIND_X9_SIZE,"md5":"9d3a6e1fb2753dda399ae165d06824ab"}"""
+
         val FIND_X9_EU = DeviceSnapshot(
             productName = "CPH2797EEA", brand = Brand.OPPO, model = "CPH2797", manufacturer = "OPPO",
             androidRelease = "17", sdkInt = 37, otaVersion = "CPH2797_11.C.34_1340_202610011200",

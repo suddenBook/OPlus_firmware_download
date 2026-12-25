@@ -1,5 +1,6 @@
 package com.desmond.ofd.backend
 
+import com.desmond.ofd.backend.danielspringer.DanielspringerApi
 import com.desmond.ofd.backend.danielspringer.DanielspringerLookup
 import com.desmond.ofd.backend.danielspringer.DanielspringerSource
 import com.desmond.ofd.backend.mirror.MirrorClient
@@ -31,7 +32,36 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+
+/**
+ * Spaces requests to danielspringer.at, also between tests, because the site answers persistence by
+ * blocking the address. After a refusal, or when the tests ask for more than they should need, it
+ * sends nothing.
+ */
+private object DanielspringerRequests : Interceptor {
+    val statuses = mutableListOf<Int>()
+    private var sent = 0
+    private var earliestNext = System.nanoTime()
+
+    val client: OkHttpClient = OkHttpClient.Builder().addInterceptor(this).build()
+
+    @Synchronized
+    override fun intercept(chain: Interceptor.Chain): Response {
+        if (statuses.any { it == 403 || it == 429 }) throw IOException("the site refused an earlier request")
+        if (sent == MAX_REQUESTS) throw IOException("$MAX_REQUESTS requests are enough")
+        TimeUnit.NANOSECONDS.sleep(earliestNext - System.nanoTime())
+        sent++
+        return try {
+            chain.proceed(chain.request()).also { statuses += it.code }
+        } finally {
+            earliestNext = System.nanoTime() + TimeUnit.SECONDS.toNanos(25)
+        }
+    }
+
+    private const val MAX_REQUESTS = 4
+}
 
 /** Explicitly opt in; normal unit tests and release builds never depend on upstream uptime. */
 @RunWith(RobolectricTestRunner::class)
@@ -39,12 +69,34 @@ import java.util.concurrent.TimeUnit
 class LiveBackendSmokeTest {
     @Test fun danielspringer_plk110_gate_and_download_ranges() = runBlocking {
         assumeTrue(System.getenv("OFD_LIVE_SMOKE") == "1")
-        val result = DanielspringerSource().latest("PLK110", SaleRegion.CHINA)
-        assertTrue("danielspringer lookup failed", result is DanielspringerLookup.Found)
+        val result = DanielspringerSource(DanielspringerApi(DanielspringerRequests.client)).latest("PLK110", SaleRegion.CHINA)
+        assertTrue("danielspringer lookup failed: $result", result is DanielspringerLookup.Found)
         result as DanielspringerLookup.Found
         assertTrue(result.source is FirmwareSource.Gate)
         verifyRanges((result.source as FirmwareSource.Gate).gateUrl, result.sizeBytes, result.md5)
         println("danielspringer: ${result.versionName}; ${result.sizeBytes} bytes; md5=${result.md5}; ranges OK")
+    }
+
+    @Test fun danielspringer_find_x9_by_region_from_one_answer_that_the_site_confirms() = runBlocking {
+        assumeTrue(System.getenv("OFD_LIVE_SMOKE") == "1")
+        var clock = 0L
+        val source = DanielspringerSource(DanielspringerApi(DanielspringerRequests.client, now = { clock }))
+        val before = DanielspringerRequests.statuses.size
+        for (region in listOf(SaleRegion("TW"), SaleRegion("EU"))) {
+            val result = source.latest("CPH2797", region)
+            assertTrue("$region: $result", result is DanielspringerLookup.Found)
+            result as DanielspringerLookup.Found
+            assertEquals(region, result.region)
+            println("danielspringer ${region.code}: ${result.versionName}; ${result.realOtaVersion}; md5=${result.md5}")
+        }
+        val elsewhere = source.latest("CPH2797", SaleRegion("ZZ"))
+        assertTrue("$elsewhere", elsewhere is DanielspringerLookup.OtherRegionsOnly)
+        println("danielspringer lists the Find X9 for ${(elsewhere as DanielspringerLookup.OtherRegionsOnly).regions.joinToString { it.code }}")
+        assertEquals(listOf(200), DanielspringerRequests.statuses.drop(before))
+
+        clock += TimeUnit.HOURS.toMillis(1)
+        assertTrue(source.latest("CPH2797", SaleRegion("TW")) is DanielspringerLookup.Found)
+        assertEquals("an unchanged answer is only confirmed", listOf(200, 304), DanielspringerRequests.statuses.drop(before))
     }
 
     @Test fun mirror_plk110_token_proxy_and_download_ranges() = runBlocking {

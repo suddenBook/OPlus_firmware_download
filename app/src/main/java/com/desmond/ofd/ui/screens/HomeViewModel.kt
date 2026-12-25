@@ -438,7 +438,22 @@ class HomeViewModel(
                 securityPatch = found.securityPatch,
                 expiresAtEpochSeconds = found.expiresAtEpochSeconds,
             )
-            is DanielspringerLookup.Failed -> BackendOutcome.Failure(BackendMessage.Raw(found.detail))
+            is DanielspringerLookup.Failed -> BackendOutcome.Failure(
+                when (found) {
+                    DanielspringerLookup.RegionUnreadable -> backendMessage(R.string.error_read_device_properties)
+                    DanielspringerLookup.ModelNotListed -> backendMessage(R.string.backend_error_model_not_in_catalog)
+                    is DanielspringerLookup.OtherRegionsOnly -> BackendMessage.Raw(
+                        "$modelCode is in the danielspringer catalog for ${found.regions.joinToString { it.code }}, " +
+                            "but not for ${region.code}",
+                    )
+                    is DanielspringerLookup.RequestFailed ->
+                        backendMessage(R.string.backend_error_network, found.trouble.technicalDetail())
+                    is DanielspringerLookup.UnreadableAnswer ->
+                        backendMessage(R.string.backend_error_content, found.detail)
+                    is DanielspringerLookup.LinkUnverified ->
+                        backendMessage(R.string.backend_error_download_link_unverified, found.problem.technicalDetail())
+                },
+            )
         }
 
     private suspend fun mirrorOutcome(modelCode: String): BackendOutcome =
