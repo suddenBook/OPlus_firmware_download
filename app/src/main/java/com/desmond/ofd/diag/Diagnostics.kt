@@ -13,7 +13,7 @@ import java.net.URLDecoder
  * Context, a client, a lambda, or anything that touches `android.os.Build` / `android.net.Uri`
  * (both are unmocked stubs on the JVM). Callers pass in already-read values instead.
  *
- * Rendering ends with [redactMirrorIdentifiers], which is what keeps the secondary source out of
+ * Rendering ends with [withoutLocalAddress], which is what keeps the phone's own address out of
  * reports that users paste into public issues.
  */
 
@@ -40,7 +40,7 @@ data class BackendDiagnostics(
     val status: Status,
     val detail: String,
 ) {
-    enum class Status { OK, FAIL, SKIPPED }
+    enum class Status { OK, FAIL }
 }
 
 /** Everything known at the end of a firmware check. */
@@ -50,61 +50,18 @@ data class CheckDiagnostics(
     val device: DeviceDiagnostics,
     val backends: List<BackendDiagnostics>,
     val winner: String? = null,
-    /**
-     * First 8 hex characters of the per-install id. Truncated deliberately: enough to correlate
-     * with a server log, too short to reuse as somebody else's full client fingerprint.
-     */
-    val installId: String? = null,
 )
 
 /** A check, plus what was being downloaded when it failed. */
 data class DownloadDiagnostics(
     val check: CheckDiagnostics,
-    /** Backend plus CDN host — never a full URL, and never the secondary source's host. */
+    /** Backend plus CDN host — never a full URL. */
     val sourceLabel: String,
     val expectedSize: Long,
     val expectedMd5: String? = null,
     /** Already reduced by [redactSafUri]. */
     val targetLabel: String,
 )
-
-private const val REDACTED = "<secondary-source>"
-
-/**
- * Values that must never appear in a report.
- *
- * Blank entries are dropped, and that filter is load-bearing rather than tidiness:
- * `String.replace("", x)` inserts `x` between every character, so a clone built without these
- * secrets would otherwise produce a report shredded into placeholder text.
- */
-private val SECRETS: List<String> = buildList {
-    listOf(
-        BuildConfig.MIRROR_BASE_URL,
-        BuildConfig.MIRROR_EMAIL,
-        BuildConfig.MIRROR_KEY,
-        BuildConfig.MIRROR_UA,
-    ).forEach { value ->
-        if (value.isNotBlank()) {
-            add(value)
-            value.toHttpUrlOrNull()?.host?.takeIf { it.isNotBlank() }?.let(::add)
-        }
-    }
-}.distinct().sortedByDescending { it.length }
-
-/** A JWT, in case a token ever reaches a message; its payload carries the authorized email. */
-private val JWT_RE = Regex("""eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+""")
-
-/**
- * Remove every trace of the secondary source from [text].
- *
- * Applied as a final whole-string pass rather than field by field, because the realistic leak is
- * exception text we never composed — `UnknownHostException: Unable to resolve host "…"`,
- * `unexpected end of stream on https://…` — which can reach a report through any error path.
- */
-fun redactMirrorIdentifiers(text: String): String {
-    val withoutSecrets = SECRETS.fold(text) { acc, secret -> acc.replace(secret, REDACTED, ignoreCase = true) }
-    return JWT_RE.replace(withoutSecrets, "<token>")
-}
 
 /**
  * Reduce a SAF document URI to its provider and file name. The middle of the path is the user's
@@ -120,7 +77,7 @@ fun redactSafUri(uri: String): String {
 }
 
 /** Host of a URL, for naming a download source without exposing a signed link. */
-fun hostOf(url: String?): String? = url?.toHttpUrlOrNull()?.host
+fun hostOf(url: String): String? = url.toHttpUrlOrNull()?.host
 
 fun CheckDiagnostics.render(): String = buildString {
     appendLine("OPlus Firmware $appVersion ($appVersionCode) — check details")
@@ -128,11 +85,7 @@ fun CheckDiagnostics.render(): String = buildString {
     appendDevice(device)
     appendLine()
     appendBackends(backends, winner)
-    installId?.let {
-        appendLine()
-        appendLine("Install id   $it")
-    }
-}.let(::withoutLocalAddress).let(::redactMirrorIdentifiers)
+}.let(::withoutLocalAddress)
 
 fun DownloadDiagnostics.render(error: String): String = buildString {
     appendLine("OPlus Firmware ${check.appVersion} (${check.appVersionCode}) — download failure")
@@ -143,14 +96,12 @@ fun DownloadDiagnostics.render(error: String): String = buildString {
     appendLine()
     appendLine("Download")
     appendLine("  Source       $sourceLabel")
-    appendLine("  Expected     ${if (expectedSize > 0) "$expectedSize bytes" else "unknown size"}" +
-        (expectedMd5?.let { ", md5 $it" } ?: ", no md5"))
+    appendLine("  Expected     $expectedSize bytes" + (expectedMd5?.let { ", md5 $it" } ?: ", no md5"))
     appendLine("  Target       $targetLabel")
-    check.installId?.let { appendLine("  Install id   $it") }
     appendLine()
     appendLine("Error")
     error.trim().lines().forEach { appendLine("  $it") }
-}.let(::withoutLocalAddress).let(::redactMirrorIdentifiers)
+}.let(::withoutLocalAddress)
 
 private fun StringBuilder.appendDevice(device: DeviceDiagnostics) {
     appendLine("Device")
@@ -167,7 +118,7 @@ private fun StringBuilder.appendBackends(backends: List<BackendDiagnostics>, win
     appendLine("Backends")
     val width = backends.maxOfOrNull { it.label.length } ?: 0
     backends.forEach {
-        appendLine("  ${it.label.padEnd(width)}  ${it.status.name.padEnd(7)} ${it.detail}")
+        appendLine("  ${it.label.padEnd(width)}  ${it.status.name.padEnd(4)} ${it.detail}")
     }
     appendLine("  -> winner: ${winner ?: "none"}")
 }

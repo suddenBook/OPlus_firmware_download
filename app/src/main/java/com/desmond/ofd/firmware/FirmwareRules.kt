@@ -22,9 +22,6 @@ internal fun md5OrNull(text: String?): String? = text?.trim()?.lowercase(Locale.
 
 private val MD5_RE = Regex("[0-9a-f]{32}")
 
-internal fun validateFirmwareSize(resolvedSize: Long, expectedSize: Long): String? =
-    firmwareSizeProblem(resolvedSize, expectedSize)?.technicalDetail()
-
 internal fun formatFirmwareBytes(bytes: Long): String = when {
     bytes < 0 -> "unknown"
     bytes >= 1L shl 30 -> String.format(Locale.US, "%.2f GiB", bytes / (1L shl 30).toDouble())

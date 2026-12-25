@@ -1,7 +1,8 @@
 package com.desmond.ofd.download
 
 import com.desmond.ofd.firmware.MIN_FULL_FIRMWARE_BYTES
-import com.desmond.ofd.firmware.validateFirmwareSize
+import com.desmond.ofd.firmware.firmwareSizeProblem
+import com.desmond.ofd.firmware.technicalDetail
 import com.desmond.ofd.http.ContentRange
 import com.desmond.ofd.http.parseContentRange
 import org.junit.Assert.assertEquals
@@ -45,18 +46,18 @@ class DownloadEngineTest {
     }
 
     @Test fun validates_firmware_size_against_expected_size() {
-        assertNull(validateFirmwareSize(MIN_FULL_FIRMWARE_BYTES, MIN_FULL_FIRMWARE_BYTES))
-        assertNull(validateFirmwareSize(-1L, MIN_FULL_FIRMWARE_BYTES))
+        assertNull(firmwareSizeProblem(MIN_FULL_FIRMWARE_BYTES, MIN_FULL_FIRMWARE_BYTES))
+        assertNull(firmwareSizeProblem(-1L, MIN_FULL_FIRMWARE_BYTES))
 
-        val suspicious = validateFirmwareSize(MIN_FULL_FIRMWARE_BYTES - 1, 0L)
+        val suspicious = firmwareSizeProblem(MIN_FULL_FIRMWARE_BYTES - 1, 0L)?.technicalDetail()
         assertNotNull(suspicious)
         assertTrue(suspicious!!.contains("Suspiciously small"))
 
-        val zero = validateFirmwareSize(0L, 0L)
+        val zero = firmwareSizeProblem(0L, 0L)?.technicalDetail()
         assertNotNull(zero)
         assertTrue(zero!!.contains("Suspiciously small"))
 
-        val mismatch = validateFirmwareSize(MIN_FULL_FIRMWARE_BYTES + 1, MIN_FULL_FIRMWARE_BYTES)
+        val mismatch = firmwareSizeProblem(MIN_FULL_FIRMWARE_BYTES + 1, MIN_FULL_FIRMWARE_BYTES)?.technicalDetail()
         assertNotNull(mismatch)
         assertTrue(mismatch!!.contains("Size mismatch"))
     }

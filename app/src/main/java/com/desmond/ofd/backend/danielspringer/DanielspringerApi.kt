@@ -230,7 +230,7 @@ internal class DanielspringerApi(
         private val USUAL_SILENCE = 5.minutes
         private val LONGEST_SILENCE = 1.hours
 
-        /** The limit is on the whole call, because the other backends' results wait for both attempts. */
+        /** The limit is on the whole call, because realme-ota's result waits for both attempts. */
         private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .callTimeout(15, TimeUnit.SECONDS)
             .build()

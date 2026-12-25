@@ -75,16 +75,6 @@ jobs:
 
       - name: Test, lint, and build unsigned release APK
         shell: bash
-        env:
-          # Secondary firmware source config (optional). Set these as repository secrets to
-          # include the source in the release build; if unset, the source is disabled and the
-          # build still succeeds.
-          MIRROR_BASE_URL: ${{ secrets.MIRROR_BASE_URL }}
-          MIRROR_KEY: ${{ secrets.MIRROR_KEY }}
-          MIRROR_UA: ${{ secrets.MIRROR_UA }}
-          # Authorized email for the token-gated download source. Without it, the source resolves
-          # metadata but downloads are disabled.
-          MIRROR_EMAIL: ${{ secrets.MIRROR_EMAIL }}
         run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
 
       - name: Align, sign, and verify APK

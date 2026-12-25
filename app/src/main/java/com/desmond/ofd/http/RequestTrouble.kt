@@ -17,8 +17,8 @@ sealed interface RequestTrouble {
     data object Timeout : RequestTrouble
 
     /**
-     * The connection was refused or broke, or TLS failed. [detail] is a short technical text. It
-     * names neither the phone's address nor the server, whose address can be confidential.
+     * The connection was refused or broke, or TLS failed. [detail] is a short technical text
+     * without any address.
      */
     data class Connection(val detail: String) : RequestTrouble
 
@@ -47,7 +47,8 @@ fun IOException.toTrouble(): RequestTrouble {
 
 /**
  * What broke the connection, for example "ConnectException: ECONNREFUSED (Connection refused)".
- * Whole messages are not passed on, because those of OkHttp and TLS can name the server.
+ * Whole messages are not passed on, because they are long, and Android's can contain the phone's
+ * address.
  */
 private fun connectionDetail(causes: List<Throwable>): String {
     val name = platformName(causes.first())

@@ -117,9 +117,6 @@ fun ResultCard(
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.download_with_size, formatBytes(winnerOutcome.sizeBytes)))
                 }
-                // Every backend can now produce a shareable link on demand, including the mirror:
-                // what gets copied is the CDN's own pre-signed URL, which says nothing about which
-                // backend found it.
                 Spacer(Modifier.height(4.dp))
                 TextButton(
                     enabled = !copying,
@@ -140,8 +137,8 @@ fun ResultCard(
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    // Minting a link is a network round trip — for the mirror, two. A disabled
-                    // button alone reads as "broken", so show that work is happening.
+                    // Minting a link takes network requests. A disabled button alone reads as
+                    // "broken", so show that work is happening.
                     if (copying) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(18.dp),
@@ -276,12 +273,7 @@ private fun ExpiryRow(expiresAt: Long, modifier: Modifier = Modifier) {
 
 @Composable
 private fun BackendsBreakdown(state: HomeUiState.Result) {
-    // An unconfigured mirror is absent, not failing. A row that could only ever fail reads as a
-    // bug in a build that never had the source to begin with.
-    val rows = state.outcomes().filterNot { (id, outcome) ->
-        id == BackendId.MIRROR && outcome == BackendOutcome.NotAttempted
-    }
-    rows.forEachIndexed { index, (id, outcome) ->
+    state.outcomes().forEachIndexed { index, (id, outcome) ->
         if (index > 0) Spacer(Modifier.height(6.dp))
         BackendRow(
             label = stringResource(backendLabelRes(id)),
@@ -295,7 +287,6 @@ private fun BackendsBreakdown(state: HomeUiState.Result) {
 private fun backendLabelRes(id: BackendId): Int = when (id) {
     BackendId.REALME_OTA -> R.string.backend_label_realme_ota
     BackendId.DANIELSPRINGER -> R.string.backend_label_danielspringer
-    BackendId.MIRROR -> R.string.backend_label_mirror
 }
 
 @Composable
@@ -308,7 +299,7 @@ private fun BackendRow(label: String, outcome: BackendOutcome, isWinner: Boolean
                 tint = if (isWinner) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(18.dp),
             )
-            is BackendOutcome.Failure, BackendOutcome.NotAttempted -> Icon(
+            is BackendOutcome.Failure -> Icon(
                 painter = painterResource(R.drawable.ic_error_outline),
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.outline,
@@ -332,7 +323,6 @@ private fun BackendRow(label: String, outcome: BackendOutcome, isWinner: Boolean
                     }
                 }
                 is BackendOutcome.Failure -> backendMessageText(outcome.message)
-                BackendOutcome.NotAttempted -> stringResource(R.string.not_run)
             }
             Text(
                 text = detail,
@@ -368,8 +358,8 @@ private fun NoResultsBlock(
 
     // Offered only when nothing was found, which is the case where the user has no other way to
     // tell us what happened. On a successful check this would be permanent clutter beside the
-    // primary action — and with the mirror as its own row, a failing backend is routine for any
-    // model it does not carry.
+    // primary action, even when one backend failed: that is routine for any model danielspringer
+    // does not list.
     Spacer(Modifier.height(12.dp))
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
@@ -394,7 +384,7 @@ private fun firmwareVersion(versionName: String): String =
 
 private fun extractBuildDate(outcome: BackendOutcome.Success): String? {
     // The dated path segment only exists in the *resolved* CDN link, never in a gate URL.
-    Regex("""/component-ota/(\d{2})/(\d{2})/(\d{2})/""").find(outcome.displayUrl.orEmpty())?.let {
+    Regex("""/component-ota/(\d{2})/(\d{2})/(\d{2})/""").find(outcome.displayUrl)?.let {
         val (y, m, d) = it.destructured
         return "20$y-$m-$d"
     }

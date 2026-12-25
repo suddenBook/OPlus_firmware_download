@@ -28,6 +28,7 @@ class HomeViewModelDownloadTest {
         val selected = BackendOutcome.Success(
             versionName = "PLK110_16.0.10.500(CN01)",
             source = FirmwareSource.Gate("https://component-ota-cn.allawntech.com/downloadCheck?id=plk110"),
+            displayUrl = "https://gauss-compota-c-cn.allawnfs.com/component-ota/file.zip?Expires=1785462000",
             sizeBytes = 9146672362L, md5 = "2cbe1af4dece932fff62c81f5e6dbb68",
         )
         val result = viewModel.startDownload(Uri.parse("content://documents/selected"), selected, "firmware.zip", check)
@@ -43,7 +44,7 @@ class HomeViewModelDownloadTest {
         })
         val selected = BackendOutcome.Success(
             "PLK110_16.0.10.500(CN01)", FirmwareSource.Direct("https://example.org/file.zip"),
-            sizeBytes = 9146672362L, md5 = null,
+            displayUrl = "https://example.org/file.zip", sizeBytes = 9146672362L, md5 = null,
         )
         val result = viewModel.startDownload(Uri.parse("content://documents/selected"), selected, "firmware.zip")
         assertEquals(DownloadStart.Failed("Service start refused"), result)

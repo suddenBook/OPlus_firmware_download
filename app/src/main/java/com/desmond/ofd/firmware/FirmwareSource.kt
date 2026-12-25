@@ -1,24 +1,8 @@
 package com.desmond.ofd.firmware
 
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-
 /**
- * Accepted firmware destinations for credential-free mirror redirects. North American builds come
- * from `android.googleapis.com`; other `googleapis.com` hosts include storage that anyone can rent.
- */
-internal fun isFirmwareDownloadUrl(candidate: String?): Boolean {
-    val url = candidate?.trim()?.toHttpUrlOrNull() ?: return false
-    if (url.scheme != "https" || url.username.isNotEmpty() || url.password.isNotEmpty()) return false
-    val allowed = listOf(
-        "allawnfs.com", "allawnofs.com", "allawntech.com", "allawnos.com", "android.googleapis.com", "gvt1.com",
-    )
-    if (allowed.none { url.host == it || url.host.endsWith(".$it") }) return false
-    val path = url.encodedPath.lowercase()
-    return path.endsWith(".zip") || path.endsWith("/downloadcheck")
-}
-
-/**
- * Where a firmware package is fetched from — expressed as a *durable* handle rather than a URL.
+ * Where a firmware package is fetched from — expressed as a *durable* address rather than as the
+ * link it leads to.
  *
  * The links themselves are pre-signed and live only minutes, while a full package takes far
  * longer to download, so the thing worth remembering is whatever can mint a fresh link. Only
@@ -39,12 +23,6 @@ sealed interface FirmwareSource {
      * Used by realme-ota and by danielspringer, whose catalog mostly stores such URLs.
      */
     data class Gate(val gateUrl: String) : FirmwareSource
-
-    /**
-     * The mirror's proxy, addressed by device name and build id. Re-resolving mints a fresh
-     * download token and follows the proxy redirect to a new CDN link.
-     */
-    data class MirrorProxy(val deviceName: String, val otaVersion: String) : FirmwareSource
 }
 
 /**

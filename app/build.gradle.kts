@@ -1,22 +1,7 @@
-import java.util.Properties
-
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
-}
-
-// Secondary "latest" firmware source: base URL + key + UA live in local.properties
-// (git-ignored) for local builds, or in environment variables (from CI secrets) for
-// GitHub Actions. Blank when unconfigured, which disables the source entirely at runtime,
-// so a clone without these values still builds and behaves as before.
-val localProperties = Properties().apply {
-    val file = rootProject.file("local.properties")
-    if (file.exists()) file.reader().use(::load)
-}
-fun secret(propKey: String, envKey: String): String {
-    val raw = localProperties.getProperty(propKey) ?: System.getenv(envKey) ?: ""
-    return raw.replace("\\", "\\\\").replace("\"", "\\\"")
 }
 
 android {
@@ -35,13 +20,6 @@ android {
         versionName = "1.6.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
-        buildConfigField("String", "MIRROR_BASE_URL", "\"${secret("mirror.baseUrl", "MIRROR_BASE_URL")}\"")
-        buildConfigField("String", "MIRROR_KEY", "\"${secret("mirror.key", "MIRROR_KEY")}\"")
-        buildConfigField("String", "MIRROR_UA", "\"${secret("mirror.ua", "MIRROR_UA")}\"")
-        // Authorized (donor) email for the token-gated download source. Blank ⇒ metadata still
-        // resolves but downloads are disabled. Keep a personal donor email OUT of public releases.
-        buildConfigField("String", "MIRROR_EMAIL", "\"${secret("mirror.email", "MIRROR_EMAIL")}\"")
     }
 
     buildTypes {

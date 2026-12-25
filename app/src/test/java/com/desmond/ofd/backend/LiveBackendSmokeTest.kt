@@ -3,9 +3,6 @@ package com.desmond.ofd.backend
 import com.desmond.ofd.backend.danielspringer.DanielspringerApi
 import com.desmond.ofd.backend.danielspringer.DanielspringerLookup
 import com.desmond.ofd.backend.danielspringer.DanielspringerSource
-import com.desmond.ofd.backend.mirror.MirrorClient
-import com.desmond.ofd.backend.mirror.MirrorLookup
-import com.desmond.ofd.backend.mirror.MirrorResolution
 import com.desmond.ofd.backend.realmeota.RealmeOtaLookup
 import com.desmond.ofd.backend.realmeota.RealmeOtaSource
 import com.desmond.ofd.backend.realmeota.network.RealmeOtaClient
@@ -30,7 +27,6 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -63,7 +59,10 @@ private object DanielspringerRequests : Interceptor {
     private const val MAX_REQUESTS = 4
 }
 
-/** Explicitly opt in; normal unit tests and release builds never depend on upstream uptime. */
+/**
+ * Explicitly opt in; normal unit tests and release builds never depend on upstream uptime.
+ * Robolectric makes OkHttp use its Android code and Android's TLS library, as on a phone.
+ */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
 class LiveBackendSmokeTest {
@@ -97,19 +96,6 @@ class LiveBackendSmokeTest {
         clock += TimeUnit.HOURS.toMillis(1)
         assertTrue(source.latest("CPH2797", SaleRegion("TW")) is DanielspringerLookup.Found)
         assertEquals("an unchanged answer is only confirmed", listOf(200, 304), DanielspringerRequests.statuses.drop(before))
-    }
-
-    @Test fun mirror_plk110_token_proxy_and_download_ranges() = runBlocking {
-        assumeTrue(System.getenv("OFD_LIVE_SMOKE") == "1")
-        val mirror = MirrorClient(RuntimeEnvironment.getApplication())
-        assertTrue("Supply mirror configuration for this opt-in smoke test", mirror.enabled)
-        val metadata = mirror.resolveLatest("PLK110")
-        assertTrue("Mirror metadata lookup failed", metadata is MirrorLookup.Found)
-        val version = (metadata as MirrorLookup.Found).version
-        val resolved = mirror.resolveDownloadUrl(version.deviceName, version.otaVersion)
-        assertTrue("Mirror token/proxy resolution failed", resolved is MirrorResolution.Resolved)
-        verifyRanges((resolved as MirrorResolution.Resolved).url, version.sizeBytes, version.md5)
-        println("Mirror: ${version.versionName}; ${version.sizeBytes} bytes; md5=${version.md5}; ranges OK")
     }
 
     @Test fun realme_ota_china_server() =

@@ -46,7 +46,6 @@
     <string name="backend_error_model_not_in_catalog">danielspringer 目錄中沒有該機型</string>
     <string name="backend_error_no_message">（無訊息）</string>
     <string name="backend_error_unknown">未知錯誤</string>
-    <string name="not_run">未執行</string>
     <string name="no_firmware_found">所有後端均未找到韌體。</string>
 
     <string name="no_active_downloads">沒有進行中的下載</string>
@@ -126,15 +125,7 @@
     <string name="notification_idle">閒置</string>
     <string name="notification_n_downloads">%1$d 個下載進行中</string>
     <string name="notification_some_failed">完成時發生錯誤</string>
-    <string name="backend_label_mirror">Mirror</string>
-    <string name="backend_error_model_not_covered">該來源不收錄此機型</string>
     <string name="backend_error_source_unavailable">來源暫時無法使用</string>
-    <string name="backend_mirror_summary">備用來源，以中國版機型為主。</string>
-    <string name="mirror_error_not_configured">此版本未設定備用來源。</string>
-    <string name="mirror_error_no_authorized_email">此版本未啟用備用來源的下載。</string>
-    <string name="mirror_error_no_ota_version">此韌體沒有 OTA 版本號，無法要求下載。</string>
-    <string name="mirror_error_token_rejected">備用來源拒絕了下載要求。</string>
-    <string name="mirror_error_no_link">備用來源沒有回傳下載連結。</string>
     <string name="copy_diagnostics">複製診斷資訊</string>
     <string name="copy_url_working">正在取得連結…</string>
 </resources>

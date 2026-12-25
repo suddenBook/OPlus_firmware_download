@@ -1,6 +1,5 @@
 package com.desmond.ofd.diag
 
-import com.desmond.ofd.BuildConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -27,10 +26,8 @@ class DiagnosticsTest {
         backends = listOf(
             BackendDiagnostics("realme-ota", BackendDiagnostics.Status.FAIL, "HTTP 2004: Result is empty"),
             BackendDiagnostics("danielspringer.at", BackendDiagnostics.Status.OK, "PLK110_16.0.9.400(CN01)"),
-            BackendDiagnostics("Mirror", BackendDiagnostics.Status.OK, "PLK110_16.0.9.400(CN01)"),
         ),
         winner = "danielspringer.at",
-        installId = "4f8a1c92",
     )
 
     // ---- content ----
@@ -42,7 +39,6 @@ class DiagnosticsTest {
         assertTrue(report.contains("PLK110_11.A.68_0680_202606250030"))
         assertTrue(report.contains("realme-ota"))
         assertTrue(report.contains("danielspringer.at"))
-        assertTrue(report.contains("Mirror"))
         assertTrue(report.contains("HTTP 2004: Result is empty"))
         assertTrue(report.contains("winner: danielspringer.at"))
         assertTrue(report.contains("Chunk 17 HTTP 403"))
@@ -62,20 +58,6 @@ class DiagnosticsTest {
 
     // ---- redaction ----
 
-    @Test fun the_secondary_source_never_appears_in_a_report() {
-        // The realistic leak is exception text we never composed, so redaction is a whole-string
-        // pass over the finished report rather than per-field sanitising.
-        val leaky = "UnknownHostException: Unable to resolve host \"${hostOfConfiguredMirror()}\"; " +
-            "email=${BuildConfig.MIRROR_EMAIL} key=${BuildConfig.MIRROR_KEY} ua=${BuildConfig.MIRROR_UA}"
-        val report = downloadDiagnostics().render(leaky)
-
-        assertRedacted(report, BuildConfig.MIRROR_BASE_URL)
-        assertRedacted(report, BuildConfig.MIRROR_EMAIL)
-        assertRedacted(report, BuildConfig.MIRROR_KEY)
-        assertRedacted(report, BuildConfig.MIRROR_UA)
-        assertRedacted(report, hostOfConfiguredMirror())
-    }
-
     @Test fun the_phones_own_address_never_appears_in_a_report() {
         val timeout = "SocketTimeoutException: failed to connect to component-ota-eu.allawnos.com/203.0.113.7 (port 443) " +
             "from /2001:db8:85a3::8a2e:370:7334 (port 41234) after 15000ms"
@@ -83,23 +65,6 @@ class DiagnosticsTest {
 
         assertTrue(report, !report.contains("2001:db8:85a3::8a2e:370:7334"))
         assertTrue(report, report.contains("component-ota-eu.allawnos.com/203.0.113.7 (port 443) after 15000ms"))
-    }
-
-    @Test fun a_jwt_is_stripped_even_though_reports_should_never_contain_one() {
-        // Defence in depth: the payload of a download token carries the authorized email.
-        val jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhQGIuY29tIn0.c2ln"
-        assertTrue(!redactMirrorIdentifiers("token=$jwt").contains(jwt))
-    }
-
-    @Test fun blank_secrets_leave_the_text_untouched() {
-        // A clone builds with blank MIRROR_* values. `String.replace("", x)` would insert the
-        // placeholder between every character and shred the whole report.
-        val text = "OPlus Firmware — download failure"
-        assertTrue(
-            "redaction must not mangle text when nothing is configured",
-            !redactMirrorIdentifiers(text).contains("<secondary-source>"),
-        )
-        assertEquals(text.length, redactMirrorIdentifiers(text).length.coerceAtMost(text.length))
     }
 
     // ---- SAF paths ----
@@ -123,7 +88,6 @@ class DiagnosticsTest {
             "gauss-compota-c-cn.allawnfs.com",
             hostOf("https://gauss-compota-c-cn.allawnfs.com/a/b.zip?Signature=secret"),
         )
-        assertEquals(null, hostOf(null))
         assertEquals(null, hostOf("not a url"))
     }
 
@@ -136,12 +100,4 @@ class DiagnosticsTest {
         expectedMd5 = "8fdbfd42136ac85e4a763129491a2b7f",
         targetLabel = "com.android.externalstorage.documents/…/PLK110.zip",
     )
-
-    private fun hostOfConfiguredMirror(): String =
-        hostOf(BuildConfig.MIRROR_BASE_URL) ?: ""
-
-    private fun assertRedacted(report: String, secret: String) {
-        if (secret.isBlank()) return // nothing configured in this build; nothing to leak
-        assertTrue("report must not contain $secret", !report.contains(secret))
-    }
 }

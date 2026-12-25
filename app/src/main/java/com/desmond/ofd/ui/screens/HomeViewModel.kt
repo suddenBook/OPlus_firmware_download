@@ -12,12 +12,6 @@ import com.desmond.ofd.R
 import com.desmond.ofd.backend.BackendId
 import com.desmond.ofd.backend.danielspringer.DanielspringerLookup
 import com.desmond.ofd.backend.danielspringer.DanielspringerSource
-import com.desmond.ofd.backend.mirror.MirrorClient
-import com.desmond.ofd.backend.mirror.MirrorConfig
-import com.desmond.ofd.backend.mirror.MirrorDownloadFailure
-import com.desmond.ofd.backend.mirror.MirrorLookup
-import com.desmond.ofd.backend.mirror.MirrorResolution
-import com.desmond.ofd.backend.mirror.MirrorUnavailableReason
 import com.desmond.ofd.backend.pickWinner
 import com.desmond.ofd.backend.realmeota.RealmeOtaLookup
 import com.desmond.ofd.backend.realmeota.RealmeOtaProblem
@@ -53,7 +47,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.IOException
 
 sealed interface BackendMessage {
     data class Resource(
@@ -70,11 +63,10 @@ sealed interface BackendOutcome {
         /** Durable handle used to (re)mint a download link — see [FirmwareSource]. */
         val source: FirmwareSource,
         /**
-         * The link as resolved during the check, for display and Copy only. Pre-signed and
-         * short-lived, so it must never be what the downloader uses; null when the source was
-         * not resolved at check time (the mirror defers it until the user actually asks).
+         * The link as resolved during the check, for display only. Pre-signed and short-lived, so
+         * it must never be what the downloader uses.
          */
-        val displayUrl: String? = null,
+        val displayUrl: String,
         val sizeBytes: Long,
         val md5: String?,
         val securityPatch: String? = null,
@@ -87,7 +79,6 @@ sealed interface BackendOutcome {
         val realOtaVersion: String? = null,
     ) : BackendOutcome
     data class Failure(val message: BackendMessage) : BackendOutcome
-    data object NotAttempted : BackendOutcome
 }
 
 /** Result of asking the ViewModel to begin a download. */
@@ -112,7 +103,6 @@ sealed interface HomeUiState {
         val device: DeviceDiagnostics,
         val realmeOta: BackendOutcome,
         val danielspringer: BackendOutcome,
-        val mirror: BackendOutcome,
         /** The source that won the version comparison; null when nothing succeeded. */
         val winner: BackendId?,
         val winnerOutcome: BackendOutcome.Success?,
@@ -121,7 +111,6 @@ sealed interface HomeUiState {
         fun outcomes(): List<Pair<BackendId, BackendOutcome>> = listOf(
             BackendId.REALME_OTA to realmeOta,
             BackendId.DANIELSPRINGER to danielspringer,
-            BackendId.MIRROR to mirror,
         )
     }
     data class Error(val message: String) : HomeUiState
@@ -132,7 +121,6 @@ class HomeViewModel(
     application: Application,
     private val realmeOtaSource: RealmeOtaSource = RealmeOtaSource(),
     private val danielspringerSource: DanielspringerSource = DanielspringerSource(),
-    private val mirrorClient: MirrorClient = MirrorClient(application),
     private val getSnapshot: () -> DeviceSnapshot = { DeviceProps.snapshot(useShellFallback = true) },
     private val enqueueDownload: (Application, DownloadParams) -> String? = { app, params ->
         DownloadCoordinator.get(app).start(params)
@@ -184,12 +172,7 @@ class HomeViewModel(
         check: CheckDiagnostics? = (_state.value as? HomeUiState.Result)?.let(::checkDiagnostics),
     ): DownloadStart {
         val params = DownloadParams(
-            sourceUrl = when (val source = outcome.source) {
-                is FirmwareSource.Direct -> source.url
-                is FirmwareSource.Gate -> source.gateUrl
-                is FirmwareSource.MirrorProxy ->
-                    return DownloadStart.Failed(getApplication<Application>().getString(R.string.mirror_error_no_link))
-            },
+            sourceUrl = sourceUrlOf(outcome.source),
             targetUri = targetUri,
             displayName = displayName,
             expectedSize = outcome.sizeBytes,
@@ -223,35 +206,23 @@ class HomeViewModel(
      * Returns null when no shareable link could be produced.
      */
     suspend fun resolveShareableUrl(outcome: BackendOutcome.Success): String? {
-        val raw = try {
-            urlProviderFor(outcome.source)()
-        } catch (_: IOException) {
-            return null
-        }
+        val url = sourceUrlOf(outcome.source)
         // A gate URL is useless outside the app (it needs the anti-leech header), so resolve it
         // through to the CDN link that anything else can actually fetch.
-        return when (val probe = firmwareUrlProbe.probe(raw, outcome.sizeBytes, expectedMd5 = outcome.md5)) {
+        return when (val probe = firmwareUrlProbe.probe(url, outcome.sizeBytes, expectedMd5 = outcome.md5)) {
             is FirmwareUrlProbeResult.Success -> probe.resolvedUrl
             is FirmwareUrlProbeResult.Failure -> null
         }
     }
 
     /**
-     * Turn a source into something that yields a fresh link on every call. A [FirmwareSource.Gate]
-     * simply returns its gate URL — the download engine performs the anti-leech hop, so each pass
-     * through it produces a newly signed link.
+     * Where to begin whenever a link is needed. For a [FirmwareSource.Gate] that is the gate
+     * itself, which gives out a fresh link on request.
      */
-    private fun urlProviderFor(source: FirmwareSource): suspend () -> String = when (source) {
-        is FirmwareSource.Direct -> ({ source.url })
-        is FirmwareSource.Gate -> ({ source.gateUrl })
-        is FirmwareSource.MirrorProxy -> ({ resolveMirrorUrl(source) })
+    private fun sourceUrlOf(source: FirmwareSource): String = when (source) {
+        is FirmwareSource.Direct -> source.url
+        is FirmwareSource.Gate -> source.gateUrl
     }
-
-    private suspend fun resolveMirrorUrl(source: FirmwareSource.MirrorProxy): String =
-        when (val resolution = mirrorClient.resolveDownloadUrl(source.deviceName, source.otaVersion)) {
-            is MirrorResolution.Resolved -> resolution.url
-            is MirrorResolution.Failed -> throw IOException(mirrorFailureMessage(resolution.reason))
-        }
 
     /** Everything a bug report needs about this check. */
     fun checkDiagnostics(state: HomeUiState.Result): CheckDiagnostics = CheckDiagnostics(
@@ -262,25 +233,20 @@ class HomeViewModel(
                 status = when (outcome) {
                     is BackendOutcome.Success -> BackendDiagnostics.Status.OK
                     is BackendOutcome.Failure -> BackendDiagnostics.Status.FAIL
-                    BackendOutcome.NotAttempted -> BackendDiagnostics.Status.SKIPPED
                 },
                 detail = when (outcome) {
                     is BackendOutcome.Success -> outcome.versionName
                     is BackendOutcome.Failure -> backendMessageText(outcome.message)
-                    BackendOutcome.NotAttempted ->
-                        getApplication<Application>().getString(R.string.not_run)
                 },
             )
         },
         winner = state.winner?.let(::backendLabel),
-        installId = installId(),
     )
 
     private fun backendLabel(id: BackendId): String = getApplication<Application>().getString(
         when (id) {
             BackendId.REALME_OTA -> R.string.backend_label_realme_ota
             BackendId.DANIELSPRINGER -> R.string.backend_label_danielspringer
-            BackendId.MIRROR -> R.string.backend_label_mirror
         },
     )
 
@@ -290,40 +256,18 @@ class HomeViewModel(
             .getString(message.resId, *message.args.toTypedArray())
     }
 
-    /**
-     * Short per-install id, present only when the secondary source is configured (it is that
-     * source's own identifier). Truncated: enough to find in a server log, too short to replay
-     * as somebody else's full client fingerprint in a report pasted somewhere public.
-     */
-    private fun installId(): String? =
-        if (MirrorConfig.isConfigured) mirrorClient.fingerprint.take(8) else null
-
-    /** Render a mirror failure through the string layer, so no code path can print its host. */
-    private fun mirrorFailureMessage(reason: MirrorDownloadFailure): String =
-        getApplication<Application>().getString(
-            when (reason) {
-                MirrorDownloadFailure.NOT_CONFIGURED -> R.string.mirror_error_not_configured
-                MirrorDownloadFailure.NO_AUTHORIZED_EMAIL -> R.string.mirror_error_no_authorized_email
-                MirrorDownloadFailure.NO_OTA_VERSION -> R.string.mirror_error_no_ota_version
-                MirrorDownloadFailure.TOKEN_REJECTED -> R.string.mirror_error_token_rejected
-                MirrorDownloadFailure.NO_LINK -> R.string.mirror_error_no_link
-            },
-        )
-
     private suspend fun runCheck(snapshot: DeviceSnapshot, region: SaleRegion) {
-        // Each branch is wrapped: these run as siblings under one coroutineScope, so an uncaught
-        // throw in any of them would cancel the others, leave the UI stuck on Loading, and escape
+        // Both branches are wrapped: they run as siblings under one coroutineScope, so an uncaught
+        // throw in one of them would cancel the other, leave the UI stuck on Loading, and escape
         // viewModelScope into a crash.
-        val (realme, springer, mirror) = coroutineScope {
+        val (realme, springer) = coroutineScope {
             val realmeDeferred = async { guarded { realmeOtaOutcome(snapshot) } }
             val springerDeferred = async { guarded { danielspringerOutcome(snapshot.modelCode, region) } }
-            val mirrorDeferred = async { guarded { mirrorOutcome(snapshot.modelCode) } }
-            Triple(realmeDeferred.await(), springerDeferred.await(), mirrorDeferred.await())
+            realmeDeferred.await() to springerDeferred.await()
         }
         val byBackend = mapOf(
             BackendId.REALME_OTA to realme,
             BackendId.DANIELSPRINGER to springer,
-            BackendId.MIRROR to mirror,
         )
         val winner = pickWinner(
             byBackend.mapNotNull { (id, outcome) ->
@@ -335,7 +279,6 @@ class HomeViewModel(
             device = snapshot.toDiagnostics(),
             realmeOta = realme,
             danielspringer = springer,
-            mirror = mirror,
             winner = winner,
             winnerOutcome = winner?.let { byBackend[it] as? BackendOutcome.Success },
         )
@@ -457,30 +400,6 @@ class HomeViewModel(
                         backendMessage(R.string.backend_error_download_link_unverified, found.problem.technicalDetail())
                 },
             )
-        }
-
-    private suspend fun mirrorOutcome(modelCode: String): BackendOutcome =
-        when (val lookup = mirrorClient.resolveLatest(modelCode)) {
-            is MirrorLookup.Found -> BackendOutcome.Success(
-                versionName = lookup.version.versionName,
-                realOtaVersion = lookup.version.otaVersion,
-                // Deliberately unresolved during the check: each resolution spends a download
-                // token, and most checks never become a download.
-                source = FirmwareSource.MirrorProxy(lookup.version.deviceName, lookup.version.otaVersion),
-                displayUrl = null,
-                sizeBytes = lookup.version.sizeBytes,
-                md5 = lookup.version.md5,
-                securityPatch = lookup.version.securityPatch,
-            )
-            is MirrorLookup.Unavailable -> when (lookup.reason) {
-                // An unconfigured build has no mirror at all; the row is hidden rather than shown
-                // as a permanent failure.
-                MirrorUnavailableReason.NOT_CONFIGURED -> BackendOutcome.NotAttempted
-                MirrorUnavailableReason.MODEL_NOT_COVERED ->
-                    BackendOutcome.Failure(backendMessage(R.string.backend_error_model_not_covered))
-                MirrorUnavailableReason.UNAVAILABLE ->
-                    BackendOutcome.Failure(backendMessage(R.string.backend_error_source_unavailable))
-            }
         }
 
     companion object {

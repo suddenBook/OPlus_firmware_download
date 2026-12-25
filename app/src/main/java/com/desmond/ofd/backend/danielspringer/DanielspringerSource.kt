@@ -16,7 +16,7 @@ sealed interface DanielspringerLookup {
         /** The label the catalog lists the build under, which is always the phone's own region. */
         val region: SaleRegion,
         val source: FirmwareSource,
-        val displayUrl: String?,
+        val displayUrl: String,
         val sizeBytes: Long,
         val md5: String?,
         val securityPatch: String?,

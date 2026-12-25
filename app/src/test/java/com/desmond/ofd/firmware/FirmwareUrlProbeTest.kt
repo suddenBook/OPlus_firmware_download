@@ -65,7 +65,7 @@ class FirmwareUrlProbeTest {
         assertEquals(listOf(MANUAL_URL, AUTOMATIC_URL), seen.drop(1))
     }
 
-    @Test fun recovers_a_mirror_cdn_link_without_changing_its_path_or_signature() = runBlocking {
+    @Test fun recovers_a_direct_cdn_link_without_changing_its_path_or_signature() = runBlocking {
         val seen = mutableListOf<String>()
         val client = clientReturning { request ->
             seen += request.url.toString()
@@ -581,7 +581,7 @@ class FirmwareUrlProbeTest {
         private const val TWO_GIB = 2L * 1024L * 1024L * 1024L
         private const val PLK110_SIZE = 9146672362L
         private const val PLK110_MD5 = "2cbe1af4dece932fff62c81f5e6dbb68"
-        // Sanitized version of the URL returned by both live backends for PLK110 16.0.10.500.
+        // Sanitized version of the link behind danielspringer's gate for PLK110 16.0.10.500.
         private const val MANUAL_URL = "https://gauss-compota-c-cn.allawnfs.com/remove-catalog/g-group/" +
             "component-ota/26/07/31/3995f394e49c49f687b1bfdad15a1e71.zip?Expires=1999999999&Signature=a%2Bb%2Fc%3D"
         private val AUTOMATIC_URL = MANUAL_URL.replace("gauss-compota-c-cn.", "gauss-compotaauto-c-cn.")

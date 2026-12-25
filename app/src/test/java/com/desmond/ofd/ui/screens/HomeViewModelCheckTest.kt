@@ -4,7 +4,6 @@ import android.os.Looper
 import com.desmond.ofd.R
 import com.desmond.ofd.backend.danielspringer.DanielspringerApi
 import com.desmond.ofd.backend.danielspringer.DanielspringerSource
-import com.desmond.ofd.backend.mirror.MirrorClient
 import com.desmond.ofd.backend.realmeota.RealmeOtaSource
 import com.desmond.ofd.backend.realmeota.data.Component
 import com.desmond.ofd.backend.realmeota.data.ComponentPacket
@@ -37,7 +36,6 @@ class HomeViewModelCheckTest {
 
     private val realmeOtaRequests = CopyOnWriteArrayList<Request>()
     private val danielspringerRequests = CopyOnWriteArrayList<Request>()
-    private val mirrorRequests = CopyOnWriteArrayList<Request>()
 
     /** Has no package for anybody. */
     private var realmeOta = RealmeOtaSource(
@@ -86,19 +84,12 @@ class HomeViewModelCheckTest {
         assertEquals(2, realmeOtaRequests.size)
     }
 
-    @Test fun the_mirror_is_asked_by_model_code() {
-        val state = check(ONEPLUS_9RT_CN)
-
-        assertEquals(setOf("MT2110_CH"), realmeOtaRequests.map { it.header("model") }.toSet())
-        assertTrue("$state", (state as? HomeUiState.Result)?.mirror is BackendOutcome.Success)
-    }
-
     @Test fun nothing_is_asked_or_offered_when_the_region_is_unreadable() {
         val state = check(FIND_X9_EU.copy(regionMark = null, nvId = null))
 
         val message = RuntimeEnvironment.getApplication().getString(R.string.error_read_device_properties)
         assertEquals(HomeUiState.Error(message), state)
-        assertEquals(0, realmeOtaRequests.size + danielspringerRequests.size + mirrorRequests.size)
+        assertEquals(0, realmeOtaRequests.size + danielspringerRequests.size)
     }
 
     @Test fun a_build_for_another_region_is_not_offered_and_the_regions_are_named() {
@@ -150,14 +141,6 @@ class HomeViewModelCheckTest {
                         .header("Content-Range", "bytes 0-0/$FIND_X9_SIZE").body("x".toResponseBody()).build()
                 }.build()),
             ),
-            mirrorClient = MirrorClient(
-                application, baseUrl = "https://mirror.test", key = "fixture-key", userAgent = "fixture-agent",
-                downloadEmail = "", httpClient = client(mirrorRequests) {
-                    // The first request reads the device list, the second the newest version.
-                    if (mirrorRequests.size == 1) """[{"device_name":"OnePlus 9RT","device_model":"MT2110"}]"""
-                    else """{"rom_version":"MT2110_13.1.0.100(CN01)","ota_version":"MT2110_11.F.10_2100_202306010000","size_bytes":"5000000000"}"""
-                },
-            ),
             getSnapshot = { snapshot },
         )
         viewModel.checkAuto()
@@ -188,12 +171,6 @@ class HomeViewModelCheckTest {
             productName = "CPH2797EEA", brand = Brand.OPPO, model = "CPH2797", manufacturer = "OPPO",
             androidRelease = "17", sdkInt = 37, otaVersion = "CPH2797_11.C.34_1340_202610011200",
             nvId = "01000100", oplusRom = "V17.0.0", displayId = "CPH2797_17.0.0.100(EX01)", regionMark = "EUEX",
-        )
-
-        val ONEPLUS_9RT_CN = DeviceSnapshot(
-            productName = "MT2110_CH", brand = Brand.OnePlus, model = "MT2110", manufacturer = "OnePlus",
-            androidRelease = "13", sdkInt = 33, otaVersion = "MT2110_11.A.10_0100_202112132205",
-            nvId = "10010111", oplusRom = "V13.0.0", displayId = "MT2110_11_A.10", regionMark = "CN",
         )
     }
 }

@@ -46,7 +46,6 @@
     <string name="backend_error_model_not_in_catalog">Model not in danielspringer catalog</string>
     <string name="backend_error_no_message">(no msg)</string>
     <string name="backend_error_unknown">unknown</string>
-    <string name="not_run">not run</string>
     <string name="no_firmware_found">No firmware found from any backend.</string>
 
     <string name="no_active_downloads">No active downloads</string>
@@ -126,15 +125,7 @@
     <string name="notification_idle">Idle</string>
     <string name="notification_n_downloads">%1$d downloads in progress</string>
     <string name="notification_some_failed">Finished with errors</string>
-    <string name="backend_label_mirror">Mirror</string>
-    <string name="backend_error_model_not_covered">This source doesn\'t carry this model</string>
     <string name="backend_error_source_unavailable">Source unavailable right now</string>
-    <string name="backend_mirror_summary">Secondary source, mainly China-market models.</string>
-    <string name="mirror_error_not_configured">This build has no secondary source configured.</string>
-    <string name="mirror_error_no_authorized_email">Downloads from the secondary source aren\'t enabled in this build.</string>
-    <string name="mirror_error_no_ota_version">This firmware has no OTA build id, so no download can be requested.</string>
-    <string name="mirror_error_token_rejected">The secondary source refused the download request.</string>
-    <string name="mirror_error_no_link">The secondary source returned no download link.</string>
     <string name="copy_diagnostics">Copy diagnostics</string>
     <string name="copy_url_working">Preparing link…</string>
 </resources>
