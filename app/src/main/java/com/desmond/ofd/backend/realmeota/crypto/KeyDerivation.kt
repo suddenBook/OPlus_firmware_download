@@ -3,7 +3,7 @@ package com.desmond.ofd.backend.realmeota.crypto
 import java.security.SecureRandom
 
 /**
- * Mirrors `realme-ota`'s `crypto.getKey()` and pseudo-key generators in `crypto.py:30–34, 78–79, 94–95`.
+ * Keys for the two legacy encryptions, derived in the way that OPPO's server and the `realme-ota` tool do it.
  *
  * The "real" 16-byte AES key for the legacy ECB / CTR-v1 paths is derived deterministically
  * from a 15-character pseudo-key:
@@ -15,7 +15,7 @@ import java.security.SecureRandom
  * AES-ECB pseudo-keys are 1 random digit + 14 random alphanumerics.
  */
 object KeyDerivation {
-    /** Hardcoded 10-element table from `crypto.py:30–31`. Do not change — server has the same table. */
+    /** Do not change: the server has the same table. */
     val keysTable: List<String> = listOf(
         "oppo1997", "baed2017", "java7865", "231uiedn", "09e32ji6",
         "0oiu3jdy", "0pej387l", "2dkliuyt", "20odiuye", "87j3id7w",

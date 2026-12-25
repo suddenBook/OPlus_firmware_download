@@ -34,7 +34,7 @@ class CallsTest {
         var closed = false
         val pending = launch(start = CoroutineStart.UNDISPATCHED) { call.await().close() }
         // The continuation is queued on this runBlocking event loop but has not consumed the
-        // response. The old isActive-then-resume bridge leaked it when cancellation won here.
+        // response. Nobody else can close it when the cancellation wins here.
         call.callback.onResponse(call, call.response { closed = true })
         pending.cancel()
         pending.join()

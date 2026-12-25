@@ -283,7 +283,7 @@ class HomeViewModel internal constructor(
      *
      * Always resolved fresh. By the time someone presses Copy the check-time link is usually
      * minutes old, and handing out an expired URL reads as a broken app rather than an expired
-     * link — especially now that the Download button mints its own and keeps working.
+     * link — especially next to a Download button that mints its own and keeps working.
      */
     fun copyLink(outcome: BackendOutcome.Success) {
         if (_linkCopy.value == LinkCopy.Working) return

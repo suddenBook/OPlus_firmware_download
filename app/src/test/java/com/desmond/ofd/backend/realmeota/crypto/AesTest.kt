@@ -4,7 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 /**
- * Golden vectors captured from realme-ota Python output (`/tmp/golden_vectors.py`).
+ * Golden vectors captured from the output of the `realme-ota` tool.
  * The deterministic paths (ECB and CTR-v1 with fixed pseudo-key) are byte-compared;
  * CTR-v2 (random key/iv) gets a round-trip plus a Python-encrypted decryption check.
  */

@@ -1,7 +1,7 @@
 package com.desmond.ofd.backend.realmeota.data
 
 /**
- * Static OPPO update endpoint configuration, ported from realme-ota's `data.py`.
+ * Addresses and public keys of OPPO's update servers, as the `realme-ota` tool uses them.
  *
  * - [serverParamsByRegion] — req-version 2 (modern, RSA-OAEP-wrapped) endpoints.
  * - [urlsV1] — RUI 1 / req-version 1 (legacy AES-ECB) endpoints.

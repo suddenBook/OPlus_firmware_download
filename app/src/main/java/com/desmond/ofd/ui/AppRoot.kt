@@ -15,7 +15,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavHostController
-import androidx.navigation.NavOptionsBuilder
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
@@ -92,12 +91,4 @@ private fun navigateToDestination(navController: NavHostController, destination:
         launchSingleTop = true
         restoreState = true
     }
-}
-
-// Keep this here so future tests can reuse the same nav-options pattern.
-@Suppress("unused")
-private fun NavOptionsBuilder.standardTabBehavior(navController: NavHostController) {
-    popUpTo(navController.graph.startDestinationId) { saveState = true }
-    launchSingleTop = true
-    restoreState = true
 }

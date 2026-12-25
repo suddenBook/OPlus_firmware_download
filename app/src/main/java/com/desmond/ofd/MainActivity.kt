@@ -11,7 +11,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        // Nothing reads these any more. An update or a restored backup can bring them along.
+        // An update can leave these behind, and nothing reads them.
         for (name in listOf("ofd_mirror", "ofd_danielspringer")) deleteSharedPreferences(name)
         setContent {
             OPlusTheme {

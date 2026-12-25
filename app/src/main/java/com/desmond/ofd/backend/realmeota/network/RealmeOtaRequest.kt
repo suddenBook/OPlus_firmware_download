@@ -22,8 +22,8 @@ data class BuiltRequest(
 )
 
 /**
- * Builds the encrypted POST body and headers for an OPPO `update/v3` query. Mirrors
- * `realme-ota`'s `Request.set_vars` + `set_body_headers` (`request.py:88–178`).
+ * Builds the encrypted POST body and headers for an OPPO `update/v3` query, in the form that the
+ * `realme-ota` tool sends.
  */
 object RealmeOtaRequest {
 
@@ -67,7 +67,7 @@ object RealmeOtaRequest {
 
         val serverParams = RealmeOtaConfig.serverParamsByRegion.getValue(region)
         val protectedKey = Rsa.wrapAesKey(ctr.keyB64, serverParams.pubKeyB64)
-        // 1 day in the future, mirroring Python's (time + 86400 * 1000) for the version field.
+        // The version of the key is a time one day in the future.
         val versionTs = (nowMs + 86_400_000L).toString()
         val protectedKeyObj = buildJsonObject {
             putJsonObject("SCENE_1") {
@@ -166,8 +166,7 @@ object RealmeOtaRequest {
         put("mode", if (d.beta) "1" else "0")
         put("registrationId", "unknown")
         put("deviceId", d.deviceId)
-        // RUI 1 sends "2" here (reference request.py:50-51 sets properties['version']='2');
-        // RUI >= 2 uses the default_body value "3".
+        // RUI 1 sends "2" here, all others send "3".
         put("version", if (d.ruiVersion == 1) "2" else "3")
         put("type", "1")
         put("otaPrefix", d.otaPrefix)

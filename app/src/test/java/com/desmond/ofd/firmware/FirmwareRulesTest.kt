@@ -17,8 +17,7 @@ class FirmwareRulesTest {
     }
 
     @Test fun parses_oss_style_expires_from_eu_edge() {
-        // EU/GL/IN edges sign Alibaba-OSS style; the old parser only knew `Expires` and so
-        // never showed a countdown outside CN.
+        // EU/GL/IN edges sign Alibaba-OSS style, with another name for the expiry than in CN.
         val url = "https://gauss-compota-c-fr.allawnofs.com/a/b.zip" +
             "?sign=x&t=6a65cf6c&x-oss-signature=sig&x-oss-signature-version=OSS2" +
             "&x-oss-expires=1785058932&x-oss-access-key-id=key"

@@ -5,8 +5,7 @@ import java.util.Locale
 
 // Floor to distinguish a real firmware package from an anti-leech/error body (tens of bytes)
 // or an HTML error page (a few KB). Kept well below any real full package (which run multiple
-// GB) but high enough to reject junk. Previously 1 GiB, which risked rejecting legitimate
-// smaller packages; the anti-leech `userId` fix now makes short rejection bodies rare anyway.
+// GB) but high enough to reject junk.
 internal const val MIN_FULL_FIRMWARE_BYTES = 100L shl 20 // 100 MiB
 
 /** Null when [resolvedSize] can be the full package. A negative size on either side means unknown. */

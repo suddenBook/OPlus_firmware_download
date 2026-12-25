@@ -20,10 +20,10 @@ class HashTest {
         )
     }
 
-    @Test fun sha256_of_real_imei() {
+    @Test fun sha256_of_an_imei() {
         assertEquals(
-            "5E2B9930DF03823C27A5E9168EB4266185A663F8E9260EF72796623E6E729343",
-            Hash.sha256Upper("860517089867818"),
+            "E27A7686B8028CFEE7B57D954C3ABCCFB2A701968925F52BBD482E77BE5DE0BB",
+            Hash.sha256Upper("123456789012345"),
         )
     }
 }
