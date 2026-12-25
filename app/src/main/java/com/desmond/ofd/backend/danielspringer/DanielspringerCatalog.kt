@@ -1,6 +1,6 @@
 package com.desmond.ofd.backend.danielspringer
 
-import com.desmond.ofd.backend.realmeota.data.Region
+import com.desmond.ofd.device.SaleRegion
 import kotlinx.serialization.json.Json
 import org.jsoup.Jsoup
 
@@ -10,7 +10,7 @@ import org.jsoup.Jsoup
  *  - [devices] — the raw catalog from the `<select#device data-devices=...>` JSON attribute,
  *    keyed by site device label (e.g. `OP 15`) → site region (e.g. `CN`) → list of display names
  *    (e.g. `PLK110_16.0.7.206(CN01)`).
- *  - [siteForModel] — inverse mapping from a model code (`PLK110`) + our [Region] to the
+ *  - [siteForModel] — inverse mapping from a model code (`PLK110`) + a [SaleRegion] to the
  *    site-specific `(deviceLabel, regionLabel)` pair we need to POST.
  *  - [versionIndexFor] — locate a specific display name's index in the list (0 = newest).
  */
@@ -30,18 +30,14 @@ class DanielspringerCatalog(val devices: Map<String, Map<String, List<String>>>)
         }
     }
 
-    /** Look up the site's `(device, region)` labels for a given model + our Region. */
-    fun siteForModel(model: String, region: Region): Pair<String, String>? {
+    /** The site's `(device, region)` labels for a model, or null when it has none for [region]. */
+    fun siteForModel(model: String, region: SaleRegion): Pair<String, String>? {
         val cached = byModel[model] ?: return null
-        val targetSiteRegion = region.toSiteRegion()
-        if (cached.second == targetSiteRegion) return cached
-        // Re-scan to find an entry that matches the target site region for this model.
+        if (cached.second == region.code) return cached
+        // The first listing found was for another region; the same device may list this one too.
         val (siteDevice, _) = cached
-        val regions = devices[siteDevice] ?: return cached
-        if (regions[targetSiteRegion]?.any { it.startsWith("${model}_") } == true) {
-            return siteDevice to targetSiteRegion
-        }
-        return cached
+        val listed = devices[siteDevice]?.get(region.code)?.any { it.startsWith("${model}_") } == true
+        return if (listed) siteDevice to region.code else null
     }
 
     /** Index of [displayName] inside `devices[siteDevice][siteRegion]`, or -1 if absent. */
@@ -71,13 +67,4 @@ class DanielspringerCatalog(val devices: Map<String, Map<String, List<String>>>)
             return DanielspringerCatalog(parsed)
         }
     }
-}
-
-/** Map our internal [Region] to danielspringer's region labels. */
-fun Region.toSiteRegion(): String = when (this) {
-    Region.GL -> "GLO"
-    Region.CN -> "CN"
-    Region.EU -> "EU"
-    Region.IN -> "IN"
-    Region.NA -> "NA"
 }

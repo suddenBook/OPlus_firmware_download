@@ -1,7 +1,7 @@
 package com.desmond.ofd.backend.danielspringer
 
 import com.desmond.ofd.backend.VersionResolver
-import com.desmond.ofd.backend.realmeota.data.Region
+import com.desmond.ofd.device.SaleRegion
 import kotlinx.coroutines.runBlocking
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -24,7 +24,7 @@ class DanielspringerApiTest {
             .readText(Charsets.UTF_8)
 
     @Test fun parses_a_real_release() = runBlocking {
-        val result = apiReturning { json(it, plk110Json) }.latest("PLK110", Region.CN)
+        val result = apiReturning { json(it, plk110Json) }.latest("PLK110", SaleRegion.CHINA)
         assertTrue(result is DanielspringerApiResult.Found)
         result as DanielspringerApiResult.Found
         assertEquals("PLK110_16.0.9.400(CN01)", result.release.version)
@@ -47,56 +47,57 @@ class DanielspringerApiTest {
         apiReturning { req ->
             seen = req.url.toString()
             json(req, plk110Json)
-        }.latest("PLK110", Region.CN)
+        }.latest("PLK110", SaleRegion.CHINA)
         assertTrue("expected a model filter, got: $seen", seen!!.contains("model=PLK110"))
         assertTrue("expected latest=1, got: $seen", seen.contains("latest=1"))
     }
 
     @Test fun prefers_the_release_matching_our_region() = runBlocking {
         val body = multiRegionJson()
-        val result = apiReturning { json(it, body) }.latest("CPH2747", Region.EU)
+        val result = apiReturning { json(it, body) }.latest("CPH2747", SaleRegion("EU"))
         result as DanielspringerApiResult.Found
         assertEquals("EU", result.release.region)
     }
 
-    @Test fun falls_back_to_newest_when_our_region_is_absent() = runBlocking {
-        // Region is inferred from device properties and can be wrong; a mismatch must degrade to
-        // "newest we know of" rather than to nothing at all.
-        val result = apiReturning { json(it, multiRegionJson()) }.latest("CPH2747", Region.NA)
-        result as DanielspringerApiResult.Found
-        assertEquals("CPH2747_16.0.9.401(EX01)", result.release.version)
+    @Test fun another_regions_build_never_stands_in_for_ours() = runBlocking {
+        val result = apiReturning { json(it, multiRegionJson()) }.latest("CPH2747", SaleRegion("TW"))
+        assertTrue("$result", result is DanielspringerApiResult.OtherRegionsOnly)
+        val detail = (result as DanielspringerApiResult.OtherRegionsOnly).detail
+        for (expected in listOf("CPH2747", "TW", "EU, GLO")) {
+            assertTrue("$detail should name $expected", detail.contains(expected))
+        }
     }
 
     @Test fun empty_catalog_is_unusable_so_the_scrape_may_still_try() = runBlocking {
         val result = apiReturning { json(it, """{"count":0,"releases":[]}""") }
-            .latest("ZZZ999", Region.GL)
+            .latest("ZZZ999", SaleRegion("GLO"))
         assertTrue(result is DanielspringerApiResult.Unusable)
     }
 
     @Test fun malformed_json_is_unusable() = runBlocking {
-        val result = apiReturning { json(it, "not json at all") }.latest("PLK110", Region.CN)
+        val result = apiReturning { json(it, "not json at all") }.latest("PLK110", SaleRegion.CHINA)
         assertTrue(result is DanielspringerApiResult.Unusable)
     }
 
     @Test fun server_error_suppresses_scraping() = runBlocking {
-        val result = apiReturning { json(it, "boom", code = 503) }.latest("PLK110", Region.CN)
+        val result = apiReturning { json(it, "boom", code = 503) }.latest("PLK110", SaleRegion.CHINA)
         assertTrue(result is DanielspringerApiResult.Unreachable)
     }
 
     @Test fun forbidden_suppresses_scraping() = runBlocking {
-        val result = apiReturning { json(it, "forbidden", code = 403) }.latest("PLK110", Region.CN)
+        val result = apiReturning { json(it, "forbidden", code = 403) }.latest("PLK110", SaleRegion.CHINA)
         assertTrue(result is DanielspringerApiResult.Unreachable)
     }
 
     @Test fun never_selects_a_release_for_a_different_model() = runBlocking {
-        val result = apiReturning { json(it, plk110Json) }.latest("CPH2747", Region.CN)
+        val result = apiReturning { json(it, plk110Json) }.latest("CPH2747", SaleRegion.CHINA)
         assertTrue(result is DanielspringerApiResult.Unusable)
     }
 
     @Test fun rate_limiting_is_unreachable_so_the_scrape_is_suppressed() = runBlocking {
         // 429 is the first stage of the site's escalation to an IP-level block. Scraping in
         // response is exactly what turns the soft limit into a hard one.
-        val result = apiReturning { json(it, "slow down", code = 429) }.latest("PLK110", Region.CN)
+        val result = apiReturning { json(it, "slow down", code = 429) }.latest("PLK110", SaleRegion.CHINA)
         assertTrue(result is DanielspringerApiResult.Unreachable)
     }
 
@@ -104,7 +105,7 @@ class DanielspringerApiTest {
         // A blocked IP presents as a transport failure. Reading that as "try the scraper" would
         // make the app deepen its own block.
         val result = apiReturning { throw IOException("Connection refused") }
-            .latest("PLK110", Region.CN)
+            .latest("PLK110", SaleRegion.CHINA)
         assertTrue(result is DanielspringerApiResult.Unreachable)
     }
 
@@ -116,8 +117,8 @@ class DanielspringerApiTest {
             calls += 1
             if (calls == 1) json(req, plk110Json, etag = "\"v1\"") else json(req, "", code = 304)
         }
-        assertTrue(api.latest("PLK110", Region.CN) is DanielspringerApiResult.Found)
-        val second = api.latest("PLK110", Region.CN)
+        assertTrue(api.latest("PLK110", SaleRegion.CHINA) is DanielspringerApiResult.Found)
+        val second = api.latest("PLK110", SaleRegion.CHINA)
         assertTrue("second call should reuse the cached body", second is DanielspringerApiResult.Found)
         second as DanielspringerApiResult.Found
         assertEquals("PLK110_16.0.9.400(CN01)", second.release.version)
@@ -129,14 +130,14 @@ class DanielspringerApiTest {
             seen += req.header("If-None-Match")
             json(req, plk110Json, etag = "\"v1\"")
         }
-        api.latest("PLK110", Region.CN)
-        api.latest("PLK110", Region.CN)
+        api.latest("PLK110", SaleRegion.CHINA)
+        api.latest("PLK110", SaleRegion.CHINA)
         assertEquals(listOf(null, "\"v1\""), seen)
     }
 
     @Test fun blank_model_is_unusable_without_a_request() = runBlocking {
         var called = false
-        val result = apiReturning { called = true; json(it, plk110Json) }.latest("", Region.CN)
+        val result = apiReturning { called = true; json(it, plk110Json) }.latest("", SaleRegion.CHINA)
         assertTrue(result is DanielspringerApiResult.Unusable)
         assertTrue("must not query the site with an empty model", !called)
     }

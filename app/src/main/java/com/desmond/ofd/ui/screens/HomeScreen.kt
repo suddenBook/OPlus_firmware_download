@@ -236,7 +236,12 @@ private fun DetectedDeviceCard(
             )
             Spacer(Modifier.height(2.dp))
             Text(
-                text = "$productName  •  Android ${Build.VERSION.RELEASE}  •  SDK ${Build.VERSION.SDK_INT}  •  ${snapshot.region.label}",
+                text = listOfNotNull(
+                    productName,
+                    "Android ${Build.VERSION.RELEASE}",
+                    "SDK ${Build.VERSION.SDK_INT}",
+                    snapshot.saleRegion?.code,
+                ).joinToString("  •  "),
                 style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

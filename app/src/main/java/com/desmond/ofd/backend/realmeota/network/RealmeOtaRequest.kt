@@ -33,7 +33,9 @@ object RealmeOtaRequest {
     }
 
     fun build(params: OtaRequestParams, nowMs: Long = System.currentTimeMillis()): BuiltRequest {
-        require(params.ruiVersion in 1..7) { "ruiVersion must be 1..7, got ${params.ruiVersion}" }
+        // No upper limit: OPPO's server does not check the generation, so a newer ColorOS than
+        // the ones known here is still worth asking for.
+        require(params.ruiVersion >= 1) { "ruiVersion must be at least 1, got ${params.ruiVersion}" }
         val derived = derive(params, nowMs)
         val plainBody = buildBody(derived)
         val plainBodyJson = json.encodeToString(JsonObject.serializer(), plainBody)
@@ -63,7 +65,7 @@ object RealmeOtaRequest {
         val outerObj = buildJsonObject { put("params", cipherIvString) }
         val outerBodyJson = json.encodeToString(JsonObject.serializer(), outerObj)
 
-        val serverParams = RealmeOtaConfig.serverParamsByRegion.getValue(region.endpointRegion)
+        val serverParams = RealmeOtaConfig.serverParamsByRegion.getValue(region)
         val protectedKey = Rsa.wrapAesKey(ctr.keyB64, serverParams.pubKeyB64)
         // 1 day in the future, mirroring Python's (time + 86400 * 1000) for the version field.
         val versionTs = (nowMs + 86_400_000L).toString()
@@ -109,35 +111,30 @@ object RealmeOtaRequest {
         if (params.model in RealmeOtaConfig.ONEPLUS_MODEL_TOKENS) {
             return RealmeOtaConfig.ONEPLUS_URL
         }
-        // OPPO's endpoint set has no separate NA — fold NA → GL for routing.
-        val endpointRegion = params.region.endpointRegion
         return when {
             params.ruiVersion >= 2 && params.reqVersion == 2 ->
-                RealmeOtaConfig.serverParamsByRegion.getValue(endpointRegion).serverURL
+                RealmeOtaConfig.serverParamsByRegion.getValue(params.region).serverURL
             params.ruiVersion >= 2 ->
-                RealmeOtaConfig.urlsV2Old.getValue(endpointRegion)
+                RealmeOtaConfig.urlsV2Old.getValue(params.region)
             else ->
-                RealmeOtaConfig.urlsV1.getValue(endpointRegion)
+                RealmeOtaConfig.urlsV1.getValue(params.region)
         }
     }
 
     private fun derive(params: OtaRequestParams, nowMs: Long): DerivedProps {
-        // Use endpointRegion so NA-region devices send "GL" to OPPO (their endpoint
-        // doesn't recognize NA as a region tag).
-        val endpointRegion = params.region.endpointRegion
         val androidVersion = "Android${10 + params.ruiVersion - 1}.0"
         val colorOSVersion =
             if (params.ruiVersion == 1) "ColorOS7"
             else "ColorOS${11 + params.ruiVersion - 2}"
         val nvCarrier = params.nvIdentifier?.takeIf { it != "0" }
-            ?: when (endpointRegion) {
+            ?: when (params.region) {
                 Region.CN -> "10010111"
                 Region.EU -> "01000100"
                 else -> "00011011"
             }
         val isRealme = if ("RMX" in params.model) "1" else "0"
         val otaPrefix = params.otaVersion.split("_").take(2).joinToString("_")
-        val language = params.language ?: if (endpointRegion == Region.CN) "zh-CN" else "en-EN"
+        val language = params.language ?: if (params.region == Region.CN) "zh-CN" else "en-EN"
         val deviceIdSource = params.deviceId ?: params.imei0 ?: DEFAULT_IMEI
         val deviceId = Hash.sha256Upper(deviceIdSource)
         return DerivedProps(
@@ -150,7 +147,7 @@ object RealmeOtaRequest {
             isRealme = isRealme,
             otaPrefix = otaPrefix,
             language = language,
-            trackRegion = endpointRegion.label,
+            trackRegion = params.region.label,
             deviceId = deviceId,
             imei = params.imei0 ?: DEFAULT_IMEI,
             imei1 = params.imei1 ?: DEFAULT_IMEI,

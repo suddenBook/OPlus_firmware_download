@@ -1,6 +1,6 @@
 package com.desmond.ofd.backend.danielspringer
 
-import com.desmond.ofd.backend.realmeota.data.Region
+import com.desmond.ofd.device.SaleRegion
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -31,14 +31,14 @@ class DanielspringerCatalogTest {
 
     @Test fun siteForModel_resolves_plk110_to_op15_cn() {
         val catalog = DanielspringerCatalog.parse(formHtml)
-        val resolved = catalog.siteForModel("PLK110", Region.CN)
+        val resolved = catalog.siteForModel("PLK110", SaleRegion.CHINA)
         assertEquals("OP 15" to "CN", resolved)
     }
 
     @Test fun siteForModel_resolves_global_oneplus15_to_glo() {
         val catalog = DanielspringerCatalog.parse(formHtml)
         // CPH2747 is the EU/GLO variant of OnePlus 15.
-        val resolved = catalog.siteForModel("CPH2747", Region.GL)
+        val resolved = catalog.siteForModel("CPH2747", SaleRegion("GLO"))
         assertNotNull(resolved)
         assertEquals("OP 15", resolved!!.first)
         assertEquals("GLO", resolved.second)
@@ -46,7 +46,7 @@ class DanielspringerCatalogTest {
 
     @Test fun siteForModel_returns_null_for_unknown_model() {
         val catalog = DanielspringerCatalog.parse(formHtml)
-        assertNull(catalog.siteForModel("ZZZUNKNOWN", Region.GL))
+        assertNull(catalog.siteForModel("ZZZUNKNOWN", SaleRegion("GLO")))
     }
 
     @Test fun versionIndex_finds_specific_version() {
@@ -56,17 +56,15 @@ class DanielspringerCatalogTest {
         assertEquals(1, idx)
     }
 
-    @Test fun region_to_site_region_mapping() {
-        assertEquals("GLO", Region.GL.toSiteRegion())
-        assertEquals("CN", Region.CN.toSiteRegion())
-        assertEquals("EU", Region.EU.toSiteRegion())
-        assertEquals("IN", Region.IN.toSiteRegion())
-        assertEquals("NA", Region.NA.toSiteRegion())
+    @Test fun siteForModel_never_answers_with_another_regions_list() {
+        val catalog = DanielspringerCatalog.parse(formHtml)
+        assertNull(catalog.siteForModel("PLK110", SaleRegion("EU")))
+        assertNull(catalog.siteForModel("CPH2747", SaleRegion("TW")))
     }
 
     @Test fun siteForModel_resolves_oneplus_13_NA_variant() {
         val catalog = DanielspringerCatalog.parse(formHtml)
-        val resolved = catalog.siteForModel("CPH2655", Region.NA)
+        val resolved = catalog.siteForModel("CPH2655", SaleRegion("NA"))
         assertEquals("OP 13" to "NA", resolved)
     }
 
@@ -83,8 +81,8 @@ class DanielspringerCatalogTest {
     }
 
     private fun DanielspringerCatalog.byModelOrNull(model: String): Pair<String, String>? =
-        siteForModel(model, Region.CN)
-            ?: siteForModel(model, Region.GL)
-            ?: siteForModel(model, Region.EU)
-            ?: siteForModel(model, Region.IN)
+        siteForModel(model, SaleRegion.CHINA)
+            ?: siteForModel(model, SaleRegion("GLO"))
+            ?: siteForModel(model, SaleRegion("EU"))
+            ?: siteForModel(model, SaleRegion("IN"))
 }

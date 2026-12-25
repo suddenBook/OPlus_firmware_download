@@ -28,6 +28,7 @@ import com.desmond.ofd.backend.realmeota.network.RealmeOtaVersionCandidates
 import com.desmond.ofd.backend.realmeota.network.RealmeOtaClient
 import com.desmond.ofd.device.DeviceProps
 import com.desmond.ofd.device.DeviceSnapshot
+import com.desmond.ofd.device.SaleRegion
 import com.desmond.ofd.device.toDiagnostics
 import com.desmond.ofd.download.DownloadCoordinator
 import com.desmond.ofd.download.DownloadParams
@@ -160,14 +161,17 @@ class HomeViewModel(
             _state.value = HomeUiState.Loading
             val snapshot = readAutoSnapshot()
                 ?: return@launch fail(R.string.error_read_device_properties)
+            // Without the phone's region any result could be another region's build.
+            val region = snapshot.saleRegion
+                ?: return@launch fail(R.string.error_read_device_properties)
             val params = OtaRequestParams(
                 model = snapshot.productName,
                 otaVersion = snapshot.otaVersion.orEmpty(),
                 ruiVersion = snapshot.ruiVersion,
                 nvIdentifier = snapshot.nvId,
-                region = snapshot.region,
+                region = region.server,
             )
-            runCheck(params, snapshot)
+            runCheck(params, snapshot, region)
         }
     }
 
@@ -312,14 +316,14 @@ class HomeViewModel(
             },
         )
 
-    private suspend fun runCheck(params: OtaRequestParams, snapshot: DeviceSnapshot) {
+    private suspend fun runCheck(params: OtaRequestParams, snapshot: DeviceSnapshot, region: SaleRegion) {
         // Each branch is wrapped: these run as siblings under one coroutineScope, so an uncaught
         // throw in any of them would cancel the others, leave the UI stuck on Loading, and escape
         // viewModelScope into a crash.
         val (realme, springer, mirror) = coroutineScope {
             val realmeDeferred = async { guarded { runRealmeOta(params) } }
-            val springerDeferred = async { guarded { danielspringerOutcome(params) } }
-            val mirrorDeferred = async { guarded { mirrorOutcome(params) } }
+            val springerDeferred = async { guarded { danielspringerOutcome(snapshot.modelCode, region) } }
+            val mirrorDeferred = async { guarded { mirrorOutcome(snapshot.modelCode) } }
             Triple(realmeDeferred.await(), springerDeferred.await(), mirrorDeferred.await())
         }
         val byBackend = mapOf(
@@ -511,8 +515,8 @@ class HomeViewModel(
         return 20
     }
 
-    private suspend fun danielspringerOutcome(params: OtaRequestParams): BackendOutcome =
-        when (val found = danielspringerSource.latest(params.model, params.region)) {
+    private suspend fun danielspringerOutcome(modelCode: String, region: SaleRegion): BackendOutcome =
+        when (val found = danielspringerSource.latest(modelCode, region)) {
             is DanielspringerLookup.Found -> BackendOutcome.Success(
                 versionName = found.versionName,
                 realOtaVersion = found.realOtaVersion,
@@ -526,8 +530,8 @@ class HomeViewModel(
             is DanielspringerLookup.Failed -> BackendOutcome.Failure(BackendMessage.Raw(found.detail))
         }
 
-    private suspend fun mirrorOutcome(params: OtaRequestParams): BackendOutcome =
-        when (val lookup = mirrorClient.resolveLatest(params.model)) {
+    private suspend fun mirrorOutcome(modelCode: String): BackendOutcome =
+        when (val lookup = mirrorClient.resolveLatest(modelCode)) {
             is MirrorLookup.Found -> BackendOutcome.Success(
                 versionName = lookup.version.versionName,
                 realOtaVersion = lookup.version.otaVersion,

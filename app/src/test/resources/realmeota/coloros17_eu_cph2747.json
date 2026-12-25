@@ -1,0 +1,134 @@
+{
+  "parent": "ota",
+  "components": [
+    {
+      "componentId": "my_manifest_CPH2747_11.C.86_1860_202611250543.44.6e4995af",
+      "componentName": "my_manifest",
+      "componentVersion": "CPH2747_11.C.86_1860_202611250543.44.6e4995af",
+      "componentPackets": {
+        "size": "8949830242",
+        "vabInfo": {
+          "data": {
+            "otaStreamingProperty": "payload_metadata.bin:61:329651,payload.bin:61:8949823973,payload_properties.txt:8949824086:457,care_map.pb:8949824584:503,metadata:8949826214:1196,metadata.pb:8949825149:1006",
+            "vab_package_hash": "ffb9ad1c98ba20dbdcd5ffc89470cf60",
+            "extra_params": "metadata_hash:a242786653600437e661d13f88863c18fa433909e03b6336eacf21ae5522b489",
+            "header": [
+              "FILE_HASH=/wPGbO47dm9hHAx7ayus0Z3GaOc7mQRotxNjO9nrrwc=",
+              "FILE_SIZE=8949823973",
+              "METADATA_HASH=fGmlf7cZtb6J0RAQwpfyFtSUaaGdGJrM3P0fm+wGk1Y=",
+              "METADATA_SIZE=329128",
+              "android_version=17",
+              "forbid_ota_local_update=false",
+              "ota_root_or_debug=false",
+              "oplus_update_engine_verify_disable=0",
+              "ota_target_version=CPH2747_11.C.86_1860_202611250543",
+              "oplus_rom_version=V17.0.0",
+              "security_patch=2026-12-01",
+              "security_patch_vendor=2026-12-01",
+              "oplus_separate_soft=24863",
+              "mainline_version=372546040"
+            ]
+          }
+        },
+        "manualUrl": "https://component-ota-eu.allawnos.com/downloadCheck?c=REDACTED&p=REDACTED&d=REDACTED&g=REDACTED&id=REDACTED&taste=REDACTED&supportDLTaste=REDACTED&mode=REDACTED&tr=REDACTED&s=REDACTED",
+        "id": "foreign_my_manifest_CPH2747_11.C.86_1860_202611250543.44.6e4995af_1_ffb9ad1c98ba20dbdcd5ffc89470cf60",
+        "type": "1",
+        "url": "https://component-ota-eu.allawnos.com/downloadCheck?c=REDACTED&p=REDACTED&d=REDACTED&g=REDACTED&id=REDACTED&taste=REDACTED&supportDLTaste=REDACTED&mode=REDACTED&tr=REDACTED&s=REDACTED",
+        "md5": "ffb9ad1c98ba20dbdcd5ffc89470cf60"
+      }
+    }
+  ],
+  "securityPatch": "2026-12-01",
+  "realVersionName": "CPH2747_17.0.2.301(EX01)",
+  "otaVersion": "CPH2747_11.C.86_1860_202611250543",
+  "isNvDescription": true,
+  "description": {
+    "opex": {
+      "title": "Update package (%s)",
+      "content": "• Improves system stability for some scenarios."
+    },
+    "share": ".",
+    "panelUrl": "https://gauss-componentotamanual.allawnofs.com/remove-26a1f9d788b576eb557a0240d172ea1e/component-ota/26/12/23/dd83643cf97d4037b90da270ee8b31f7.html",
+    "url": "https://h5fsf.coloros.com/4b04ccac9ee14defb6e0441fbf43c127/static/index.html"
+  },
+  "virtualFlag": false,
+  "versionTypeId": "non_display",
+  "versionName": "CPH2747_17.0.2.301(EX01)",
+  "rid": "00000000-0000-0000-0000-000000000000",
+  "reminderValue": {
+    "download": {
+      "notice": [
+        1,
+        3,
+        5,
+        7,
+        7,
+        7
+      ],
+      "pop": [
+        1,
+        1,
+        1
+      ],
+      "version": "1797587776000"
+    },
+    "upgrade": {
+      "notice": [
+        3,
+        5,
+        7,
+        7,
+        7
+      ],
+      "pop": [
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "version": "1797587776000"
+    }
+  },
+  "isRecruit": false,
+  "realAndroidVersion": "Android 17",
+  "opexInfo": [
+    {
+      "aid": "ovl_update_6262",
+      "versionCode": "4"
+    },
+    {
+      "aid": "ovl_update_6290",
+      "versionCode": "3"
+    }
+  ],
+  "isSecret": false,
+  "realOsVersion": "ColorOS 17.0.0",
+  "osVersion": "ColorOS 17.0",
+  "publishedTime": 1798029899524,
+  "componentAssembleType": true,
+  "googlePatchInfo": "0",
+  "id": "6b2bc0ad350d39017fff7e06",
+  "colorOSVersion": "ColorOS 17.0",
+  "isConfidential": 0,
+  "paramFlag": 1,
+  "reminderType": 1,
+  "noticeType": 0,
+  "decentralize": {
+    "strategyVersion": "9",
+    "round": 28800,
+    "offset": 26832
+  },
+  "versionCode": 1860,
+  "silenceUpdate": 0,
+  "securityPatchVendor": "2026-12-01",
+  "gkaReq": 0,
+  "realOtaVersion": "CPH2747_11.C.86_1860_202611250543",
+  "androidVersion": "Android 17",
+  "nightUpdateLimit": "00-99",
+  "secLevel": "5",
+  "versionTypeH5": "不显示",
+  "aid": "CPH2747NV44_11.C",
+  "nvId16": "NV44",
+  "status": "published"
+}

@@ -1,7 +1,7 @@
 package com.desmond.ofd.backend.danielspringer
 
 import com.desmond.ofd.backend.VersionResolver
-import com.desmond.ofd.backend.realmeota.data.Region
+import com.desmond.ofd.device.SaleRegion
 import com.desmond.ofd.http.BROWSER_USER_AGENT
 import com.desmond.ofd.http.await
 import kotlinx.coroutines.Dispatchers
@@ -21,9 +21,9 @@ import java.util.concurrent.TimeUnit
 data class DanielspringerRelease(
     val id: String = "",
     val device: String = "",
-    /** Site region label: `CN` / `EU` / `GLO` / `IN` / `NA`. */
+    /** Site region label, e.g. `CN`, `EU`, `GLO` or `TW`; see [SaleRegion]. */
     val region: String = "",
-    /** Canonical model code, matching `ro.product.name` — e.g. `PLK110`. */
+    /** Bare model code, e.g. `CPH2797`, without the region suffix some phones' names carry. */
     val model: String = "",
     /** Comparable display version, e.g. `PLK110_16.0.9.400(CN01)`. */
     val version: String = "",
@@ -56,6 +56,9 @@ private data class DanielspringerApiResponse(
  */
 sealed interface DanielspringerApiResult {
     data class Found(val release: DanielspringerRelease) : DanielspringerApiResult
+
+    /** The catalogue has the model, but only for other regions, whose builds must not stand in. */
+    data class OtherRegionsOnly(val detail: String) : DanielspringerApiResult
     data class Unusable(val detail: String) : DanielspringerApiResult
     data class Unreachable(val detail: String) : DanielspringerApiResult
 }
@@ -79,13 +82,10 @@ internal class DanielspringerApi(
     private val cache = ConcurrentHashMap<String, CachedResponse>()
 
     /**
-     * Newest release for [model], preferring the entry whose region matches [region].
-     *
-     * Deliberately queried by model alone rather than model+region: the app infers region from
-     * device properties and can get it wrong, and a mismatched region filter returns nothing at
-     * all. Asking for the model and choosing afterwards degrades to "newest we know of" instead.
+     * Newest release of [model] for [region]. Queried by model alone, so that a model listed only
+     * for other regions can be told from one that is not listed at all.
      */
-    suspend fun latest(model: String, region: Region): DanielspringerApiResult {
+    suspend fun latest(model: String, region: SaleRegion): DanielspringerApiResult {
         if (model.isBlank()) return DanielspringerApiResult.Unusable("no model code to look up")
         val path = "/api/ota.php?model=${enc(model)}&latest=1"
         val body = when (val fetched = fetch(path)) {
@@ -100,10 +100,16 @@ internal class DanielspringerApi(
         if (releases.isEmpty()) {
             return DanielspringerApiResult.Unusable("$model is not in the danielspringer catalog")
         }
-        val matchingRegion = releases.filter { it.region.equals(region.toSiteRegion(), ignoreCase = true) }
-        val preferred = (matchingRegion.ifEmpty { releases })
-            .maxWith { a, b -> VersionResolver.compare(a.version, b.version) }
-        return DanielspringerApiResult.Found(preferred)
+        val forRegion = releases.filter { it.region.equals(region.code, ignoreCase = true) }
+        if (forRegion.isEmpty()) {
+            val listed = releases.map { it.region }.distinct().joinToString()
+            return DanielspringerApiResult.OtherRegionsOnly(
+                "$model is in the danielspringer catalog for $listed, but not for ${region.code}",
+            )
+        }
+        return DanielspringerApiResult.Found(
+            forRegion.maxWith { a, b -> VersionResolver.compare(a.version, b.version) },
+        )
     }
 
     private sealed interface Fetched {

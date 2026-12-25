@@ -27,8 +27,8 @@ object DeviceProps {
         // English marketing name (e.g. "OnePlus 15"); fall back to the localized name.
         marketName = systemProperty("ro.vendor.oplus.market.enname", useShellFallback)
             ?: systemProperty("ro.vendor.oplus.market.name", useShellFallback),
-        regionMark = systemProperty("ro.vendor.oplus.regionmark", useShellFallback)
-            ?: systemProperty("persist.sys.oplus.region", useShellFallback),
+        regionMark = systemProperty("ro.vendor.oplus.regionmark", useShellFallback),
+        regionType = systemProperty("ro.oplus.image.my_region.type", useShellFallback),
     )
 
     /**

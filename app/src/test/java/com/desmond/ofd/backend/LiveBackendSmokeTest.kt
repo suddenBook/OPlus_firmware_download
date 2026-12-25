@@ -7,6 +7,7 @@ import com.desmond.ofd.backend.mirror.MirrorLookup
 import com.desmond.ofd.backend.mirror.MirrorResolution
 import com.desmond.ofd.backend.realmeota.data.OtaRequestParams
 import com.desmond.ofd.backend.realmeota.data.Region
+import com.desmond.ofd.device.SaleRegion
 import com.desmond.ofd.backend.realmeota.network.OtaResult
 import com.desmond.ofd.backend.realmeota.network.RealmeOtaClient
 import com.desmond.ofd.backend.realmeota.network.RealmeOtaDownloadSelection
@@ -37,7 +38,7 @@ import java.util.concurrent.TimeUnit
 class LiveBackendSmokeTest {
     @Test fun danielspringer_plk110_gate_and_download_ranges() = runBlocking {
         assumeTrue(System.getenv("OFD_LIVE_SMOKE") == "1")
-        val result = DanielspringerSource(RuntimeEnvironment.getApplication()).latest("PLK110", Region.CN)
+        val result = DanielspringerSource(RuntimeEnvironment.getApplication()).latest("PLK110", SaleRegion.CHINA)
         assertTrue("danielspringer lookup failed", result is DanielspringerLookup.Found)
         result as DanielspringerLookup.Found
         assertTrue(result.source is FirmwareSource.Gate)

@@ -36,9 +36,7 @@ Queried through the site's public JSON API:
 GET /api/ota.php?model=<MODEL>&latest=1
 ```
 
-The `model` filter takes the canonical model code the app already reads from the
-device, so no catalog mapping is needed. Responses are cached by `ETag` and
-revalidated with `If-None-Match`.
+The `model` filter takes the bare model code, such as `CPH2797`, without the region suffix that the product name of some phones carries. Only a release for the phone's own region is offered; if the catalog lists the model for other regions only, the app says so. Responses are cached by `ETag` and revalidated with `If-None-Match`.
 
 The API returns a `source_url` — an OPPO `/downloadCheck` gate URL — and optional
 size and MD5 metadata. The app resolves and probes the link, checks its size and
@@ -71,6 +69,10 @@ The app reads firmware properties from the phone it runs on:
 - `ro.build.version.realmeui`
 - `ro.build.version.oplusrom`
 - `ro.build.display.id`
+- `ro.vendor.oplus.regionmark`
+- `ro.oplus.image.my_region.type`
+
+The region mark names the region the firmware was built for; if it is missing, the region type does, and then the NV ID. If none of them names a region, the app says that it could not read the device and offers nothing, because a guess could offer another region's build.
 
 Android does not expose these through normal public SDK APIs, so the app reads
 `android.os.SystemProperties` by reflection.

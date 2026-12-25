@@ -1,6 +1,6 @@
 package com.desmond.ofd.backend.danielspringer
 
-import com.desmond.ofd.backend.realmeota.data.Region
+import com.desmond.ofd.device.SaleRegion
 import com.desmond.ofd.firmware.FirmwareUrlProbe
 import com.desmond.ofd.firmware.FirmwareUrlProbeResult
 import com.desmond.ofd.firmware.firmwareSourceFor
@@ -140,11 +140,11 @@ class DanielspringerClient(
     @Serializable
     private data class LazyResolution(val ok: Boolean = false, val url: String = "")
 
-    /** Convenience wrapper: resolve via realme-ota's [Region] + a model code. */
+    /** Convenience wrapper: resolve by model code and region. */
     suspend fun fetchLatestUrlForModel(
         catalog: DanielspringerCatalog,
         model: String,
-        region: Region,
+        region: SaleRegion,
         versionIndex: Int = 0,
     ): DanielspringerResult? {
         val (siteDevice, siteRegion) = catalog.siteForModel(model, region) ?: return null

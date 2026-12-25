@@ -1,6 +1,6 @@
 package com.desmond.ofd.backend.danielspringer
 
-import com.desmond.ofd.backend.realmeota.data.Region
+import com.desmond.ofd.device.SaleRegion
 import com.desmond.ofd.firmware.FirmwareUrlProbe
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
@@ -13,24 +13,37 @@ import org.junit.Test
 
 class DanielspringerSourceTest {
     @Test fun retains_the_catalog_md5_when_the_cdn_omits_it() = runBlocking {
-        val result = source(cdnSize = SIZE, cdnMd5 = null).latest("PLK110", Region.CN)
+        val result = source(cdnSize = SIZE, cdnMd5 = null).latest("PLK110", SaleRegion.CHINA)
         assertTrue(result is DanielspringerLookup.Found)
         assertEquals(MD5, (result as DanielspringerLookup.Found).md5)
     }
 
     @Test fun verifies_the_cdn_size_against_the_catalog() = runBlocking {
-        val result = source(cdnSize = SIZE + 1, cdnMd5 = MD5).latest("PLK110", Region.CN)
+        val result = source(cdnSize = SIZE + 1, cdnMd5 = MD5).latest("PLK110", SaleRegion.CHINA)
         assertTrue(result is DanielspringerLookup.Failed)
         assertTrue((result as DanielspringerLookup.Failed).detail.contains("Size mismatch"))
     }
 
     @Test fun rejects_a_cdn_checksum_that_disagrees_with_the_catalog() = runBlocking {
         val result = source(cdnSize = SIZE, cdnMd5 = "00000000000000000000000000000000")
-            .latest("PLK110", Region.CN)
+            .latest("PLK110", SaleRegion.CHINA)
         assertTrue(result is DanielspringerLookup.Failed)
     }
 
-    private fun source(cdnSize: Long, cdnMd5: String?): DanielspringerSource {
+    @Test fun a_model_listed_only_for_other_regions_fails_without_scraping_the_site() = runBlocking {
+        val scraper = DanielspringerClient(
+            OkHttpClient.Builder().addInterceptor { error("The site must not be scraped: ${it.request().url}") }.build(),
+        )
+        val result = source(cdnSize = SIZE, cdnMd5 = MD5, scraper = scraper).latest("PLK110", SaleRegion("EU"))
+        assertTrue("$result", result is DanielspringerLookup.Failed)
+        assertTrue("$result", (result as DanielspringerLookup.Failed).detail.contains("CN"))
+    }
+
+    private fun source(
+        cdnSize: Long,
+        cdnMd5: String?,
+        scraper: DanielspringerClient = DanielspringerClient(),
+    ): DanielspringerSource {
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("OK")
@@ -47,6 +60,7 @@ class DanielspringerSourceTest {
         }.build()
         return DanielspringerSource(
             api = DanielspringerApi(httpClient = client),
+            scraper = scraper,
             probe = FirmwareUrlProbe(client),
             breaker = ScrapeBreaker(object : BreakerStore {
                 override fun getLong(key: String, fallback: Long) = fallback

@@ -88,6 +88,29 @@ class VersionResolverTest {
         assertEquals(null, VersionResolver.parse("PLK110_alpha.beta(CN01)"))
     }
 
+    @Test fun relation_tells_newer_same_and_older_builds_apart() {
+        val installed = "CPH2797_17.0.1.200(EX01)"
+        assertEquals(VersionRelation.NEWER, VersionResolver.relation("CPH2797_17.0.2.300(EX01)", installed))
+        assertEquals(VersionRelation.SAME, VersionResolver.relation("CPH2797_17.0.1.200(EX01)", installed))
+        assertEquals(VersionRelation.OLDER, VersionResolver.relation("CPH2797_17.0.0.100(EX01)", installed))
+    }
+
+    @Test fun relation_understands_a_test_build() {
+        val testBuild = "RMX5210_17.0.0.31(SP01EX01)"
+        assertEquals(VersionRelation.NEWER, VersionResolver.relation("RMX5210_17.0.2.300(EX01)", testBuild))
+        assertEquals(VersionRelation.OLDER, VersionResolver.relation(testBuild, "RMX5210_17.0.2.300(EX01)"))
+        assertEquals(VersionRelation.SAME, VersionResolver.relation(testBuild, testBuild))
+    }
+
+    @Test fun relation_is_unknown_unless_both_names_hold_a_version() {
+        val current = "NE2213_16.0.5.703(EX01)"
+        for (unreadable in listOf("NE2213_11_C.26", "HD1905_14_200306", "TP1A.220905.001", "", null)) {
+            assertEquals("offered $unreadable", VersionRelation.UNKNOWN, VersionResolver.relation(unreadable, current))
+            assertEquals("installed $unreadable", VersionRelation.UNKNOWN, VersionResolver.relation(current, unreadable))
+        }
+        assertEquals(VersionRelation.UNKNOWN, VersionResolver.relation("NE2213_11_C.26", "NE2213_11_C.26"))
+    }
+
     @Test fun major_minor_compare_dominates_patch() {
         // 17.x > 16.x regardless of the rest.
         assertTrue(VersionResolver.compare(

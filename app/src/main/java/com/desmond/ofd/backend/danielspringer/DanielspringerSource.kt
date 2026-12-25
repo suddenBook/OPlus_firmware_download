@@ -1,7 +1,7 @@
 package com.desmond.ofd.backend.danielspringer
 
 import android.content.Context
-import com.desmond.ofd.backend.realmeota.data.Region
+import com.desmond.ofd.device.SaleRegion
 import com.desmond.ofd.firmware.FirmwareSource
 import com.desmond.ofd.firmware.FirmwareUrlProbe
 import com.desmond.ofd.firmware.FirmwareUrlProbeResult
@@ -48,7 +48,7 @@ class DanielspringerSource internal constructor(
 
     @Volatile private var catalogCache: DanielspringerCatalog? = null
 
-    suspend fun latest(model: String, region: Region): DanielspringerLookup =
+    suspend fun latest(model: String, region: SaleRegion): DanielspringerLookup =
         when (val result = api.latest(model, region)) {
             is DanielspringerApiResult.Found -> {
                 breaker.noteHostHealthy()
@@ -60,6 +60,7 @@ class DanielspringerSource internal constructor(
                 breaker.noteHostTrouble()
                 DanielspringerLookup.Failed(result.detail)
             }
+            is DanielspringerApiResult.OtherRegionsOnly -> DanielspringerLookup.Failed(result.detail)
             is DanielspringerApiResult.Unusable -> scrapeFallback(model, region, result.detail)
         }
 
@@ -90,7 +91,7 @@ class DanielspringerSource internal constructor(
 
     private suspend fun scrapeFallback(
         model: String,
-        region: Region,
+        region: SaleRegion,
         apiDetail: String,
     ): DanielspringerLookup {
         if (!breaker.mayScrape(model)) return DanielspringerLookup.Failed(apiDetail)
