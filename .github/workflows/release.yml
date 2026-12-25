@@ -133,20 +133,12 @@ jobs:
 
       - name: Write release notes
         shell: bash
-        env:
-          VERSION_NAME: ${{ steps.version.outputs.name }}
-          VERSION_CODE: ${{ steps.version.outputs.code }}
         run: |
-          set -euo pipefail
-          awk -v version="$VERSION_NAME" '
-            $0 == "## " version { printing = 1; next }
-            printing && /^## / { exit }
-            printing { print }
-          ' CHANGELOG.md > release-notes.md
-          cat >> release-notes.md <<EOF
+          cat > release-notes.md <<EOF
+          Automated release for ${{ steps.version.outputs.tag }}.
 
-          - Version name: $VERSION_NAME
-          - Version code: $VERSION_CODE
+          - Version name: ${{ steps.version.outputs.name }}
+          - Version code: ${{ steps.version.outputs.code }}
           - Commit: ${{ github.sha }}
           - APK: app-release.apk
           EOF
