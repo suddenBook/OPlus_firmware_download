@@ -1,6 +1,8 @@
 package com.desmond.ofd.download
 
 import com.desmond.ofd.download.DownloadRecords.Record
+import com.desmond.ofd.download.DownloadRecords.Saved
+import com.desmond.ofd.download.SegmentTable.Part
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -33,6 +35,17 @@ class DownloadRecordsTest {
         )
         DownloadRecords(file).remove("2")
         assertEquals(listOf("1"), DownloadRecords(file).all().map { it.id })
+    }
+
+    @Test fun the_progress_of_a_download_is_read_back_as_it_was() {
+        val saved = Saved(
+            "https://gate.test/downloadCheck?id=1", 9L shl 30, expectedMd5 = null, cdnMd5 = "ab".repeat(16), etag = "\"x-1\"",
+            parts = listOf(Part(0, 99, 100), Part(100, (9L shl 30) - 1, 5L shl 30)),
+            volume = 60_000_000, hasRoom = true, repeated = true, usesAnyNetwork = true,
+        )
+        val record = Record("1", "content://docs/a", "a.zip", started = true, saved)
+        DownloadRecords(file).put(record)
+        assertEquals(listOf(record), DownloadRecords(file).all())
     }
 
     @Test fun a_document_has_only_its_newest_record() {

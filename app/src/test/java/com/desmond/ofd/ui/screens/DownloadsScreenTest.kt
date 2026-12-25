@@ -3,11 +3,13 @@ package com.desmond.ofd.ui.screens
 import android.net.Uri
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import com.desmond.ofd.R
 import com.desmond.ofd.download.DownloadCoordinator
 import com.desmond.ofd.download.DownloadEngine
@@ -89,6 +91,13 @@ class DownloadsScreenTest {
         assertEquals(setOf(second), coordinator.jobs.value.keys)
         press(R.string.cancel)
         assertTrue(coordinator.jobs.value.isEmpty())
+    }
+
+    @Test @Config(qualifiers = "w1280dp-h800dp")
+    fun on_a_tablet_the_cards_stay_narrow() {
+        start("a.zip")
+        // The card has a padding of 16 dp on both sides.
+        compose.onNodeWithText(text(R.string.cancel)).assertWidthIsEqualTo(608.dp)
     }
 
     private fun start(name: String) = coordinator.start(

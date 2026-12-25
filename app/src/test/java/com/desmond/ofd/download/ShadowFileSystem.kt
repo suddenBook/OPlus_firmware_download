@@ -1,6 +1,7 @@
 package com.desmond.ofd.download
 
 import android.system.ErrnoException
+import android.system.OsConstants
 import android.system.StructStat
 import android.system.StructStatVfs
 import org.robolectric.annotation.Implementation
@@ -26,7 +27,14 @@ class ShadowFileSystem : ShadowLinux() {
     @Implementation
     protected fun ftruncate(fd: FileDescriptor, length: Long) {
         failIfAsked("ftruncate")
-        FileOutputStream(fd).channel.truncate(length)
+        val channel = FileOutputStream(fd).channel
+        // The channel itself only makes a file shorter.
+        if (length <= channel.size()) channel.truncate(length).let { return }
+        roomToGrow?.let {
+            channel.write(ByteBuffer.allocate(1), channel.size() + it - 1)
+            throw ErrnoException("ftruncate", OsConstants.ENOSPC)
+        }
+        channel.write(ByteBuffer.allocate(1), length - 1)
     }
 
     @Implementation
@@ -42,15 +50,20 @@ class ShadowFileSystem : ShadowLinux() {
     }
 
     @Implementation
-    override fun fstat(fd: FileDescriptor?): StructStat =
-        StructStat(0, 0, 0, 0, 0, 0, 0, FileOutputStream(fd!!).channel.size(), 0, 0, 0, BLOCK, heldBytes / 512)
+    override fun fstat(fd: FileDescriptor?): StructStat = failIfAsked("fstat").let {
+        StructStat(0, 0, 0, links(), 0, 0, 0, FileOutputStream(fd!!).channel.size(), 0, 0, 0, BLOCK, heldBytes / 512)
+    }
 
     companion object {
         const val BLOCK = 4096L
         var freeBytes = Long.MAX_VALUE / 2
         var heldBytes = 0L
+        /** The names of an open file. It has none once it was deleted. Some providers do not count them. */
+        var links: () -> Long = { 1L }
         var volumeBlocks = 1L shl 40
         var largestWrite = Int.MAX_VALUE
+        /** For a drive without sparse files that is full before a file has got its size. */
+        var roomToGrow: Long? = null
         /** The error each call answers with, by the name of the call. */
         val errors = mutableMapOf<String, Int>()
 
@@ -63,8 +76,10 @@ class ShadowFileSystem : ShadowLinux() {
         fun reset() {
             freeBytes = Long.MAX_VALUE / 2
             heldBytes = 0L
+            links = { 1L }
             volumeBlocks = 1L shl 40
             largestWrite = Int.MAX_VALUE
+            roomToGrow = null
             errors.clear()
         }
     }

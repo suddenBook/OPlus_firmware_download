@@ -33,6 +33,7 @@ import com.desmond.ofd.R
 import com.desmond.ofd.download.DownloadCoordinator
 import com.desmond.ofd.download.DownloadState
 import com.desmond.ofd.download.PauseReason
+import com.desmond.ofd.ui.readableWidth
 import kotlinx.coroutines.delay
 
 private const val DOUBLE_TAP_IS_OVER_MS = 700L
@@ -66,7 +67,8 @@ fun DownloadsScreen(modifier: Modifier = Modifier) {
                     .fillMaxSize()
                     .padding(padding)
                     .padding(horizontal = 16.dp, vertical = 12.dp)
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScroll(rememberScrollState())
+                    .readableWidth(),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 DownloadCards(

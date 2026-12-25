@@ -56,8 +56,6 @@ class DownloadService : LifecycleService() {
         val working = jobs.any { it.state.isWorking }
         // Renewed with every update. The time limit only matters if the updates ever stop.
         if (working) wakeLock.acquire(WAKE_LOCK_LIMIT_MS)
-        if (jobs.isNotEmpty()) showNotification(jobs)
-        if (!working) releaseWakeLock()
         if (jobs.none { it.state.isRunning }) {
             isStopping = true
             ServiceCompat.stopForeground(
@@ -65,6 +63,9 @@ class DownloadService : LifecycleService() {
             )
             stopSelf()
         }
+        // The last one comes after that, because no tap clears the notification of a service in the foreground.
+        if (jobs.isNotEmpty()) showNotification(jobs)
+        if (!working) releaseWakeLock()
     }
 
     private fun showNotification(jobs: List<DownloadCoordinator.DownloadJob>) {

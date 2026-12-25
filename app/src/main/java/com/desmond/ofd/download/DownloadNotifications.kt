@@ -19,6 +19,10 @@ object DownloadNotifications {
 
     const val CHANNEL_ID = "ofd_downloads"
     const val NOTIFICATION_ID = 0xD0F0
+    private const val EXTRA_SHOW_DOWNLOADS = "com.desmond.ofd.SHOW_DOWNLOADS"
+
+    /** Whether the app is opened with a tap on the notification, which should lead to the downloads. */
+    fun isTap(intent: Intent): Boolean = intent.getBooleanExtra(EXTRA_SHOW_DOWNLOADS, false)
 
     /** Also updates the name of an existing channel, which matters after a change of the app's language. */
     fun ensureChannel(context: Context) {
@@ -38,8 +42,11 @@ object DownloadNotifications {
         val states = jobs.map { it.state }
         val (title, text, indeterminate, percent) = describe(context, states)
 
-        val openIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
-            ?: Intent()
+        // The same as a start from the launcher, so that the app never gets a second window. The flags hand the
+        // intent to the window that is open already.
+        val openIntent = (context.packageManager.getLaunchIntentForPackage(context.packageName) ?: Intent())
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            .putExtra(EXTRA_SHOW_DOWNLOADS, true)
         val pi = PendingIntent.getActivity(
             context,
             0,
@@ -56,8 +63,9 @@ object DownloadNotifications {
             .setContentTitle(title)
             .setContentText(text)
             .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setOngoing(anyRunning)
-            .setAutoCancel(!anyRunning)
+            .setAutoCancel(states.none { it.isUnfinished })
             .setContentIntent(pi)
         if (anyWorking) builder.setProgress(100, percent, indeterminate)
         return builder.build()

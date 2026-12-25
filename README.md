@@ -107,13 +107,19 @@ The CN manual CDN (`gauss-compota-c-cn.allawnfs.com`) sometimes returns `404 NoS
 
 If the CDN refuses a link that came from a gate, the resolver asks the gate once for a fresh one and checks that, unless the gate hands out the same link again. Firmware checks and Copy URL also repeat a check up to twice after a problem that may pass, such as a lost connection or a server error, unless it has already taken long, the server did not answer in time, or it asks for a long wait. Downloads leave that to their own retries.
 
-Foreground work starts as soon as a save location is selected, before the link is checked. It stops when no download can go on by itself, even when cards remain in the Downloads tab.
+Foreground work starts as soon as a save location is selected, before the link is checked. It stops when no download can go on by itself, even when cards remain in the Downloads tab. Its notification appears at once, and a tap on it leads to the Downloads tab. The notification tells what the user does not know yet, so it leaves out a stopped download that the user has seen and left alone. When everything it tells about is over, the tap also clears it; as long as one of these downloads waits for the user, it stays.
 
-As long as the app is running and the server supports range requests, an interruption costs no progress. The downloader notes which parts of the file are on disk and asks only for the rest. Without a network it waits, and continues by itself when there is one again. With a network it tries again after growing pauses and follows `Retry-After`. When nothing has arrived for 10 minutes, it pauses until the user taps Continue; if nothing has arrived since the start, the download fails instead. A connection that has finished its part takes over half of what the slowest one still has to do.
+If the server supports range requests, an interruption costs no progress. The downloader notes which parts of the file are on disk and asks only for the rest. Without a network it waits, and continues by itself when there is one again. With a network it tries again after growing pauses and follows `Retry-After`. When nothing has arrived for 10 minutes, it pauses until the user taps Continue; if nothing has arrived since the start, the download fails instead. A connection that has finished its part takes over half of what the slowest one still has to do.
 
-A download uses a metered connection, such as mobile data or a hotspot, only if it began on one or if the user allows it on its card. Android 15 and later limit background downloads to six hours in 24, waiting included. The download then keeps its data and waits until the user opens the app and taps Continue.
+A download uses a metered connection, such as mobile data or a hotspot, only if it began on one or if the user allows it on its card. As soon as Android switches to an unmetered network, a running download moves there with new connections, because the open ones could go on using mobile data for half a minute. The permission of the user ends at that moment, so the next loss of the network asks again. A network counts as unmetered in this sense only if Android has found the internet behind it. Android 15 and later limit background downloads to six hours in 24, waiting included. The download then keeps its data and waits until the user opens the app and taps Continue.
 
-The free space is checked before the chosen document is touched, if the storage reports it, and an existing file that the user has chosen to overwrite stays as it is until the first new data arrives. If the app is killed during a download, even a paused one, the file has its final name and often its full size, but not all of its content. The next start therefore shows a card that warns about it and can delete it. Such a download cannot be continued. A download that fails is over as well: the app deletes the incomplete file, and a new attempt starts from the beginning.
+Whenever a download pauses or waits, and every 30 seconds while it runs, the app makes sure that the data has reached the storage. Then it saves what it takes to go on: the address of the source, the size, the checksums, the tag of the file, and the list of finished parts. If the app is killed or the phone restarts, the next start shows the download as paused, and Continue fetches only what is missing. The file has to be where it was, with its full size. If its memory card or USB drive is not there, the download appears as soon as it is. A link that may be signed is never saved, so the rare download that has nothing better cannot be continued by a later run of the app.
+
+Without saved progress, a killed download leaves a file that has its final name and size, but not all of its content. The next start shows a card that warns about it and can delete it. A download that fails is over: the app deletes the incomplete file, and a new attempt starts from the beginning.
+
+The free space is checked before the chosen document is touched, if the storage reports it. On the phone's own storage, 500 MiB have to stay free in addition to the package and to what other unfinished downloads still need there. That is the limit below which Android itself warns of low storage. Other apps may use up half of this reserve while a download runs; after that it ends with the message that the storage is full. Without a reserve, Android's own provider for downloads would crash when the storage is full, and would take the app with it. A memory card or a USB drive can be filled almost completely. If other apps have taken the room for the rest while a download was waiting, it does not go on, but keeps its data and asks for more room.
+
+The file gets its final size before the first data is written. A drive that cannot hold such a file, like one with FAT32 and its limit of 4 GiB, refuses it at that moment and not after several GB. An existing file that the user has chosen to overwrite stays as it is until then. If the user deletes the file during the download, the app usually notices it within half a minute, and in any case before it goes on after a pause.
 
 The downloader supports:
 
@@ -151,6 +157,8 @@ A failed download offers a copy-pasteable report, and so does a check in which a
 - which source won, and how its build compares with the installed one
 - for a failed download also its source, its target, the expected size and MD5, and the error
 
+If the app was restarted during the download, the report has only the version of the app, the model and Android version of the phone, and the last of these points.
+
 Links are cut down to their host, because the rest can be a signature. The phone's own network address is left out, and file paths are reduced to the storage provider and file name.
 
 ## Building
@@ -171,7 +179,7 @@ The release workflow runs the unit and integration tests and Android lint and bu
 
 The command leaves an unsigned APK. The workflow signs it afterwards, for which it needs the repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`.
 
-The tests replay the CN 404 and automatic-CDN response, links that the CDN no longer accepts, lost networks, and cancellation. Integration tests download 100 MiB files from a fake CDN and compare every byte, to check fallback, refreshed links, interruptions, and truncation.
+The tests replay the CN 404 and automatic-CDN response, links that the CDN no longer accepts, lost networks, a full storage, a killed app, and cancellation. Integration tests download 100 MiB files from a fake CDN and compare every byte, to check fallback, refreshed links, interruptions, and truncation.
 
 Live checks are opt-in:
 

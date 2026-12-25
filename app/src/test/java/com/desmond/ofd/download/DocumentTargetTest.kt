@@ -7,6 +7,7 @@ import android.content.Intent
 import android.database.MatrixCursor
 import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
@@ -15,6 +16,7 @@ import android.system.OsConstants
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -29,6 +31,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowEnvironment
 import org.robolectric.shadows.ShadowStorageManager
 import java.io.File
 import java.io.FileNotFoundException
@@ -47,9 +50,11 @@ class DocumentTargetTest {
 
     @Before fun setUp() {
         ShadowFileSystem.reset()
+        ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED)
         CacheClearing.asked = 0
         CacheClearing.freed = null
         file = temporary.newFile("firmware.zip")
+        ShadowFileSystem.links = { if (file.exists()) 1 else 0 }
         provider = Robolectric.setupContentProvider(Documents::class.java, AUTHORITY)
         provider.file = file
         target = DocumentTarget(context, uri)
@@ -65,13 +70,24 @@ class DocumentTargetTest {
         assertEquals("hello world!", file.readText())
     }
 
-    @Test fun opening_for_writing_keeps_the_old_content_until_it_is_truncated() {
+    @Test fun opening_for_writing_keeps_the_old_content_until_the_document_gets_its_new_size() {
         file.writeText("old content")
         target.openForWriting().use {
             assertEquals("old content", file.readText())
-            it.truncate()
+            it.resize(3)
+            assertEquals(3L, file.length())
+            it.resize(5L shl 30)
+            assertEquals(5L shl 30, file.length())
         }
-        assertEquals(0L, file.length())
+    }
+
+    @Test fun a_drive_that_cannot_hold_the_file_refuses_its_size_and_the_old_content_stays() {
+        file.writeText("old content")
+        for ((errno, trouble) in listOf(OsConstants.EFBIG to StorageTrouble.FILE_TOO_LARGE, OsConstants.ENOSPC to StorageTrouble.FULL)) {
+            ShadowFileSystem.errors["ftruncate"] = errno
+            target.openForWriting().use { assertEquals(trouble, storageTrouble { it.resize(5L shl 30) }) }
+        }
+        assertEquals("old content", file.readText())
     }
 
     @Test fun a_full_storage_a_file_size_limit_and_other_errors_are_told_apart() {
@@ -79,6 +95,8 @@ class DocumentTargetTest {
             OsConstants.ENOSPC to StorageTrouble.FULL,
             OsConstants.EDQUOT to StorageTrouble.FULL,
             OsConstants.EFBIG to StorageTrouble.FILE_TOO_LARGE,
+            OsConstants.ENOENT to StorageTrouble.GONE,
+            OsConstants.ESTALE to StorageTrouble.GONE,
             OsConstants.EROFS to StorageTrouble.OTHER,
             OsConstants.EIO to StorageTrouble.OTHER,
         )
@@ -95,22 +113,24 @@ class DocumentTargetTest {
     @Test fun a_provider_that_cannot_sync_does_not_spoil_a_complete_file() {
         for (errno in listOf(OsConstants.EINVAL, OsConstants.ENOSYS, OsConstants.EOPNOTSUPP)) {
             ShadowFileSystem.errors["fsync"] = errno
-            target.openForWriting().use { it.sync() }
+            target.openForWriting().use { assertFalse("but it promises nothing", it.sync()) }
         }
+        ShadowFileSystem.errors.clear()
+        target.openForWriting().use { assertTrue(it.sync()) }
     }
 
     @Test fun room_counts_what_overwriting_the_document_gives_back() {
-        ShadowFileSystem.freeBytes = 10 * MIB
+        ShadowFileSystem.freeBytes = PHONE_RESERVE + 10 * MIB
         ShadowFileSystem.heldBytes = 30 * MIB
-        target.openForWriting().use { assertEquals(40 * MIB, it.room(wanted = 35 * MIB)) }
+        target.openForWriting().use { assertEquals(PHONE_RESERVE + 40 * MIB, it.room(wanted = 35 * MIB)) }
         assertEquals("nothing is cleared while there is room", 0L, CacheClearing.asked)
     }
 
     @Test fun other_apps_caches_are_cleared_only_when_that_is_what_it_takes() {
-        ShadowFileSystem.freeBytes = 10 * MIB
-        CacheClearing.freed = { ShadowFileSystem.freeBytes = 50 * MIB }
-        target.openForWriting().use { assertEquals(50 * MIB, it.room(wanted = 35 * MIB)) }
-        assertEquals(35 * MIB, CacheClearing.asked)
+        ShadowFileSystem.freeBytes = PHONE_RESERVE + 10 * MIB
+        CacheClearing.freed = { ShadowFileSystem.freeBytes = PHONE_RESERVE + 50 * MIB }
+        target.openForWriting().use { assertEquals(PHONE_RESERVE + 50 * MIB, it.room(wanted = 35 * MIB)) }
+        assertEquals("Android adds a reserve of its own", 35 * MIB, CacheClearing.asked)
     }
 
     @Test fun a_storage_that_cannot_be_cleared_reports_what_it_has() {
@@ -121,16 +141,57 @@ class DocumentTargetTest {
 
     @Test fun a_provider_that_knows_no_volume_size_does_not_count_as_full() {
         ShadowFileSystem.freeBytes = 0
-        target.openForWriting().use { assertTrue(it.isStorageFull()) }
+        target.openForWriting().use { assertTrue(it.spare()!! < 0) }
         ShadowFileSystem.volumeBlocks = 0
-        target.openForWriting().use {
-            assertNull(it.room(wanted = MIB))
-            assertFalse(it.isStorageFull())
+        repeat(2) {
+            target.openForWriting().use {
+                assertNull(it.room(wanted = MIB))
+                assertNull(it.spare())
+                assertNull(it.volume)
+            }
+            ShadowFileSystem.errors["fstatvfs"] = OsConstants.ENOSYS
         }
-        ShadowFileSystem.errors["fstatvfs"] = OsConstants.ENOSYS
+    }
+
+    @Test fun a_download_leaves_a_reserve_on_the_phone_and_stops_when_others_have_used_up_half_of_it() {
+        ShadowFileSystem.freeBytes = 10 * PHONE_RESERVE
         target.openForWriting().use {
-            assertNull(it.room(wanted = MIB))
-            assertFalse(it.isStorageFull())
+            assertEquals(PHONE_RESERVE, it.reserve)
+            assertEquals(10 * PHONE_RESERVE - PHONE_RESERVE / 2, it.spare())
+        }
+    }
+
+    @Test fun a_card_of_its_own_can_be_filled_almost_completely() {
+        Robolectric.setupContentProvider(Documents::class.java, "com.android.externalstorage.documents").file = file
+        fun reserveOn(drive: String) = documentOn(drive).openForWriting().use { it.reserve }
+        assertTrue(reserveOn("1234-ABCD") <= 4 * MIB)
+        assertEquals(PHONE_RESERVE, reserveOn("primary"))
+        assertEquals(PHONE_RESERVE, reserveOn("home"))
+    }
+
+    @Test fun documents_on_the_same_storage_can_be_told_from_those_on_another() {
+        fun volume() = target.openForWriting().use { it.volume }
+        val first = volume()
+        ShadowFileSystem.freeBytes = 7 * MIB
+        assertEquals(first, volume())
+        ShadowFileSystem.volumeBlocks = 1_000
+        assertNotEquals(first, volume())
+    }
+
+    @Test fun a_drive_that_is_full_before_the_file_has_its_size_gets_everything_back() {
+        for (old in listOf("", "old content")) {
+            file.writeText(old)
+            ShadowFileSystem.roomToGrow = MIB
+            target.openForWriting().use { assertEquals(StorageTrouble.FULL, storageTrouble { it.resize(5L shl 30) }) }
+            assertEquals(old, file.readText())
+        }
+    }
+
+    @Test fun a_document_says_whether_it_has_all_its_room_already() {
+        ShadowFileSystem.heldBytes = 2 * MIB
+        target.openForWriting().use {
+            assertFalse("a sparse file", it.resize(3 * MIB))
+            assertTrue(it.resize(2 * MIB))
         }
     }
 
@@ -147,6 +208,17 @@ class DocumentTargetTest {
         assertEquals(StorageTrouble.NO_ACCESS, storageTrouble { target.secure() })
         provider.onOpen = { throw IllegalStateException("provider bug") }
         assertEquals(StorageTrouble.NO_ACCESS, storageTrouble { target.secure() })
+    }
+
+    @Test fun a_document_that_was_there_when_the_download_began_and_is_not_now_was_moved_or_deleted() {
+        target.secure()
+        file.delete()
+        assertEquals(StorageTrouble.GONE, storageTrouble { target.openForWriting() })
+        // The access often ends together with the document.
+        provider.onOpen = { throw SecurityException("no access") }
+        assertEquals(StorageTrouble.GONE, storageTrouble { target.openForWriting() })
+        provider.onOpen = { throw IllegalStateException("provider bug") }
+        assertEquals("that says nothing about the document", StorageTrouble.NO_ACCESS, storageTrouble { target.openForWriting() })
     }
 
     @Test fun reading_back_returns_the_content_and_reports_a_broken_provider_as_a_read_error() {
@@ -177,6 +249,63 @@ class DocumentTargetTest {
         assertTrue(target.delete())
     }
 
+    @Test fun a_deletion_that_worked_although_the_provider_calls_it_failed_counts() {
+        // Android's provider does that on a memory card when the file system has run into an error.
+        provider.onDelete = {
+            file.delete()
+            provider.onOpen = { throw SecurityException("access to a deleted document is revoked") }
+            throw IllegalStateException("Failed to delete")
+        }
+        assertTrue(target.delete())
+    }
+
+    @Test fun losing_access_through_a_deletion_that_failed_does_not_count_as_deleted() {
+        // Android's provider does that when the storage is so full that it cannot even note the deletion.
+        provider.onDelete = {
+            provider.onOpen = { throw SecurityException("no access") }
+            throw IllegalStateException("Failed to delete")
+        }
+        assertFalse(target.delete())
+        assertTrue(file.exists())
+    }
+
+    @Test fun a_provider_that_counts_no_links_is_asked_for_the_document_instead() {
+        ShadowFileSystem.links = { 0 }
+        provider.onDelete = {}
+        assertFalse(target.delete())
+        provider.onDelete = { file.delete() }
+        assertTrue(target.delete())
+    }
+
+    @Test fun a_file_that_is_deleted_while_it_is_being_written_is_noticed_with_the_next_sync() {
+        target.openForWriting().use {
+            it.write("half a file".toByteArray(), 11, 0)
+            assertTrue(it.sync())
+            file.delete()
+            it.write("half a file".toByteArray(), 11, 0)
+            assertEquals(StorageTrouble.GONE, storageTrouble { it.sync() })
+        }
+        file.createNewFile()
+        ShadowFileSystem.links = { 0 }
+        target.openForWriting().use { assertTrue("a provider that counts no links", it.sync()) }
+    }
+
+    @Test fun an_open_file_shows_in_different_ways_that_it_is_deleted_and_not_every_error_means_that() {
+        // Older versions of Android ask for the file by its name, which is not there any more.
+        for ((errno, isDeleted) in listOf(OsConstants.ENOENT to true, OsConstants.ESTALE to true, OsConstants.EIO to false)) {
+            target.openForWriting().use {
+                ShadowFileSystem.errors["fstat"] = errno
+                if (isDeleted) assertEquals(StorageTrouble.GONE, storageTrouble { it.sync() }) else assertTrue(it.sync())
+                ShadowFileSystem.errors.clear()
+            }
+        }
+        provider.onDelete = {
+            ShadowFileSystem.errors["fstat"] = OsConstants.EIO
+            throw IllegalStateException("Failed to delete")
+        }
+        assertFalse("the file is still there", target.delete())
+    }
+
     @Test fun a_file_that_the_app_cannot_reach_any_more_is_not_taken_for_deleted() {
         target.secure()
         // The user has moved or renamed it, so it still exists, and is still incomplete.
@@ -197,13 +326,39 @@ class DocumentTargetTest {
     }
 
     @Test fun a_file_on_a_drive_that_is_not_plugged_in_is_not_taken_for_deleted() {
-        fun documentOn(drive: String) =
-            DocumentTarget(context, DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "$drive:firmware.zip"))
         Robolectric.setupContentProvider(Documents::class.java, "com.android.externalstorage.documents").file = file
         file.delete()
         assertTrue(documentOn("1234-ABCD").exists())
         assertFalse(documentOn("1234-ABCD").delete())
-        assertFalse("the phone's own storage is always there", documentOn("primary").exists())
+        assertFalse("the phone's own storage is there", documentOn("primary").exists())
+    }
+
+    @Test fun nobody_knows_anything_about_a_file_while_its_storage_is_not_mounted() {
+        file.delete()
+        assertTrue(target.isStorageThere())
+        assertFalse(target.exists())
+        // After the phone was switched on, Android takes a moment to mount its own storage.
+        ShadowEnvironment.setExternalStorageState(Environment.MEDIA_UNMOUNTED)
+        assertFalse(target.isStorageThere())
+        assertTrue(target.exists())
+        ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED)
+        assertFalse("a card that is not in its slot", documentOn("1234-ABCD").isStorageThere())
+    }
+
+    @Test fun a_waiting_download_can_ask_whether_the_rest_still_fits() {
+        ShadowFileSystem.freeBytes = PHONE_RESERVE / 2 + 10 * MIB
+        assertTrue(target.hasRoomFor(10 * MIB))
+        CacheClearing.freed = { throw IOException("nothing to clear") }
+        assertFalse(target.hasRoomFor(11 * MIB))
+        CacheClearing.freed = { ShadowFileSystem.freeBytes = PHONE_RESERVE + 20 * MIB }
+        assertTrue("Android drops some caches", target.hasRoomFor(20 * MIB))
+        assertEquals(20 * MIB, CacheClearing.asked)
+        assertEquals("closing after writing would need room itself", setOf("r"), provider.modes.toSet())
+
+        ShadowFileSystem.volumeBlocks = 0
+        assertTrue("a storage that does not say", target.hasRoomFor(1L shl 40))
+        provider.onOpen = { throw SecurityException("no access") }
+        assertTrue("the download itself will find out", target.hasRoomFor(1L shl 40))
     }
 
     @Test fun reads_the_name_the_document_really_has() {
@@ -213,14 +368,16 @@ class DocumentTargetTest {
         assertNull(target.name())
     }
 
-    @Test fun a_new_document_works_with_a_provider_that_cannot_shorten_files() {
+    @Test fun a_provider_that_cannot_change_the_size_is_in_the_way_only_when_the_old_file_is_too_long() {
         ShadowFileSystem.errors["ftruncate"] = OsConstants.ENOSYS
-        target.openForWriting().use {
-            it.truncate()
-            it.write("new".toByteArray(), 3, 0)
+        repeat(2) {
+            target.openForWriting().use {
+                it.resize(3)
+                it.write("new".toByteArray(), 3, 0)
+            }
+            assertEquals("new", file.readText())
         }
-        assertEquals("new", file.readText())
-        target.openForWriting().use { assertEquals(StorageTrouble.OTHER, storageTrouble { it.truncate() }) }
+        target.openForWriting().use { assertEquals(StorageTrouble.OTHER, storageTrouble { it.resize(2) }) }
     }
 
     @Test fun a_failure_never_mentions_the_users_folders() {
@@ -234,7 +391,13 @@ class DocumentTargetTest {
         assertTrue(target.isEmpty())
         file.writeText("x")
         assertFalse(target.isEmpty())
+        assertEquals(1L, target.size())
+        file.delete()
+        assertNull(target.size())
     }
+
+    private fun documentOn(drive: String) =
+        DocumentTarget(context, DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "$drive:firmware.zip"))
 
     private fun storageTrouble(block: () -> Unit): StorageTrouble {
         val failure = assertThrows(DownloadFailedException::class.java) { block() }.failure
@@ -246,11 +409,13 @@ class DocumentTargetTest {
         lateinit var file: File
         var displayName: String? = null
         var onOpen: () -> Unit = {}
+        val modes = mutableListOf<String>()
         var onDelete: () -> Unit = { if (!file.delete()) throw FileNotFoundException("no such document") }
 
         override fun onCreate() = true
         override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
             onOpen()
+            modes += mode
             if (!file.exists()) throw FileNotFoundException(uri.toString())
             return ParcelFileDescriptor.open(file, ParcelFileDescriptor.parseMode(mode))
         }
@@ -286,6 +451,7 @@ class DocumentTargetTest {
     private companion object {
         const val AUTHORITY = "com.desmond.ofd.test.documents"
         const val MIB = 1L shl 20
+        const val PHONE_RESERVE = 500 * MIB
         const val READ_WRITE = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
     }
 }

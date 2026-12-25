@@ -4,6 +4,7 @@ import android.net.Uri
 import com.desmond.ofd.download.FakeCdn.Companion.GATE
 import com.desmond.ofd.download.FakeCdn.Companion.hang
 import com.desmond.ofd.firmware.LinkProblem
+import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -14,12 +15,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.Call
+import okhttp3.Request
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -30,11 +33,14 @@ import java.io.File
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.net.InetSocketAddress
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
 import kotlin.coroutines.CoroutineContext
 
 @RunWith(RobolectricTestRunner::class)
@@ -45,12 +51,17 @@ class DownloadCoordinatorTest {
     private val time = FastTime()
     private val network = MutableStateFlow(WIFI)
     private val targets = ConcurrentHashMap<Uri, FileTarget>()
-    private val records by lazy { DownloadRecords(File(temporary.root, "downloads.json")) }
+    /** Has the documents and the notes about them, which is what stays when the app is killed. */
+    private lateinit var storage: File
+    private lateinit var records: DownloadRecords
     private val serviceStarts = AtomicInteger()
     private val notificationsHidden = AtomicInteger()
     private var serviceProblem: RuntimeException? = null
     private var onServiceStart: () -> Unit = {}
-    private val coordinator by lazy { newCoordinator() }
+    private var run: DownloadCoordinator? = null
+    private val coordinator: DownloadCoordinator get() = run ?: newCoordinator().also { run = it }
+
+    @Before fun setUp() = useStorage(temporary.root)
 
     @After fun tearDown() = coordinator.jobs.value.keys.forEach(coordinator::cancel)
 
@@ -243,12 +254,147 @@ class DownloadCoordinatorTest {
 
         coordinator.resume(id)
         awaitServed(TestFirmware.SIZE / 2)
-        // The permission is for the whole download, not only until the next change.
+        // The permission outlasts a gap, because nothing better has come up in the meantime.
         network.value = OFFLINE
         awaitState<DownloadState.Paused>(id)
         network.value = MOBILE
         awaitState<DownloadState.Completed>(id)
         TestFirmware.assertComplete(fileOf(TARGET))
+        assertServedOnce()
+    }
+
+    @Test fun the_permission_for_mobile_data_ends_when_wifi_is_back() = runBlocking<Unit> {
+        slowDown()
+        val id = coordinator.start(params())!!
+        for (round in 1..2) {
+            awaitServed(round * 10 * MIB)
+            network.value = MOBILE
+            awaitTrue("it asks, round $round") {
+                (state(id) as? DownloadState.Paused)?.reason == PauseReason.MOBILE_DATA_ONLY
+            }
+            coordinator.resume(id)
+            awaitState<DownloadState.Active>(id)
+            awaitServed(round * 10 * MIB + 5 * MIB)
+            network.value = WIFI
+        }
+        cdn.beforePiece = { _, _ -> }
+        awaitState<DownloadState.Completed>(id)
+        TestFirmware.assertComplete(fileOf(TARGET))
+        assertServedOnce()
+    }
+
+    @Test fun a_vpn_that_loses_its_carrier_for_a_moment_ends_no_permission() = runBlocking<Unit> {
+        slowDown()
+        val id = coordinator.start(params())!!
+        awaitServed(4 * MIB)
+        network.value = MOBILE
+        awaitState<DownloadState.Paused>(id)
+        coordinator.resume(id)
+        awaitServed(10 * MIB)
+        val states = ConcurrentLinkedQueue<DownloadState>()
+        val watch = launch(Dispatchers.Default) { coordinator.jobs.collect { jobs -> jobs[id]?.state?.let(states::add) } }
+        val requests = cdn.requests.size
+        // The VPN itself stays, and with nothing below it Android does not call it metered.
+        network.value = WIFI.copy(validated = false)
+        delay(100)
+        network.value = MOBILE
+        delay(200)
+        assertEquals("the connections are left alone", requests, cdn.requests.size)
+        cdn.beforePiece = { _, _ -> }
+        awaitState<DownloadState.Completed>(id)
+        watch.cancel()
+        assertTrue("nobody is asked again", states.none { it is DownloadState.Paused })
+    }
+
+    @Test fun a_free_network_is_used_as_soon_as_it_is_known_to_work() = runBlocking<Unit> {
+        network.value = MOBILE
+        val opened = ConcurrentHashMap<Call, NetworkState>()
+        cdn.beforeAnswer = { opened[it] = network.value }
+        val switchedAt = AtomicLong(Long.MAX_VALUE)
+        val wasted = AtomicInteger()
+        slowDownAfter { _, call ->
+            if (System.nanoTime() - switchedAt.get() > 500_000_000 && opened[call] != WIFI) wasted.incrementAndGet()
+        }
+        val id = coordinator.start(params())!!
+        awaitServed(8 * MIB)
+        network.value = WIFI.copy(validated = false)
+        delay(100)
+        switchedAt.set(System.nanoTime())
+        network.value = WIFI
+        awaitState<DownloadState.Completed>(id)
+        assertEquals(0, wasted.get())
+    }
+
+    @Test fun no_connection_of_the_old_network_is_used_again() = runBlocking<Unit> {
+        // An idle connection that the next request would take, because it is the client's own.
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { it.use { exchange -> exchange.sendResponseHeaders(204, -1) } }
+        server.start()
+        try {
+            network.value = MOBILE
+            slowDown()
+            val id = coordinator.start(params())!!
+            awaitServed(4 * MIB)
+            val real = cdn.client.newBuilder().apply { interceptors().clear() }.build()
+            real.newCall(Request.Builder().url("http://127.0.0.1:${server.address.port}/").build()).execute().close()
+            assertEquals(1, cdn.client.connectionPool.connectionCount())
+            network.value = WIFI
+            awaitTrue("it is closed") { cdn.client.connectionPool.connectionCount() == 0 }
+            assertTrue("and not only at the end", state(id) is DownloadState.Active)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test fun a_running_download_moves_to_wifi_at_once_wherever_it_began() = runBlocking<Unit> {
+        for (began in listOf(MOBILE, WIFI)) {
+            network.value = began
+            cdn.served.set(0)
+            // A connection stays on the network on which it was opened.
+            val opened = ConcurrentHashMap<Call, NetworkState>()
+            val wasted = AtomicInteger()
+            val switchedAt = AtomicLong(Long.MAX_VALUE)
+            cdn.beforeAnswer = { opened[it] = network.value }
+            slowDownAfter { _, call ->
+                val isLate = System.nanoTime() - switchedAt.get() > 500_000_000
+                if (isLate && opened[call] == MOBILE) wasted.incrementAndGet()
+            }
+            val id = coordinator.start(params())!!
+            awaitServed(4 * MIB)
+            if (began == WIFI) {
+                network.value = MOBILE
+                awaitState<DownloadState.Paused>(id)
+                coordinator.resume(id)
+            }
+            awaitServed(12 * MIB)
+            switchedAt.set(System.nanoTime())
+            network.value = WIFI
+            awaitState<DownloadState.Completed>(id)
+            assertEquals("pieces that arrived over mobile data", 0, wasted.get())
+            TestFirmware.assertComplete(fileOf(TARGET))
+            assertServedOnce()
+        }
+    }
+
+    @Test fun a_download_that_may_use_any_network_returns_to_wifi_each_time() = runBlocking<Unit> {
+        val opened = ConcurrentHashMap<Call, NetworkState>()
+        cdn.beforeAnswer = { opened[it] = network.value }
+        val switchedAt = AtomicLong(Long.MAX_VALUE)
+        val wasted = AtomicInteger()
+        slowDownAfter { _, call ->
+            // Wi-Fi ends its connections when it goes. Mobile data does not.
+            if (opened[call] == WIFI && network.value == MOBILE) throw IOException("Software caused connection abort")
+            if (opened[call] == MOBILE && System.nanoTime() - switchedAt.get() > 500_000_000) wasted.incrementAndGet()
+        }
+        network.value = MOBILE
+        val id = coordinator.start(params())!!
+        for ((i, next) in listOf(WIFI, MOBILE, WIFI).withIndex()) {
+            awaitServed((i + 1) * 8 * MIB)
+            network.value = next
+        }
+        switchedAt.set(System.nanoTime())
+        awaitState<DownloadState.Completed>(id)
+        assertEquals("pieces that arrived over mobile data", 0, wasted.get())
         assertServedOnce()
     }
 
@@ -319,6 +465,27 @@ class DownloadCoordinatorTest {
         TestFirmware.assertComplete(fileOf(TARGET))
         assertServedOnce()
         assertEquals("the service is needed again", 2, serviceStarts.get())
+    }
+
+    @Test fun the_notification_stays_as_long_as_one_of_the_stopped_downloads_waits_for_the_user() = runBlocking<Unit> {
+        slowDown()
+        val first = coordinator.start(params())!!
+        val second = coordinator.start(params(OTHER_TARGET, "other.zip", md5 = null))!!
+        awaitServed(MIB)
+        coordinator.pauseAll()
+        coordinator.cancel(first)
+        awaitTrue("the first one is over") { !fileOf(TARGET).exists() }
+        assertEquals(0, notificationsHidden.get())
+
+        // The user has gone on without the second one, so the notification is about the third one.
+        cdn.beforePiece = { _, _ -> }
+        val third = startWhenFree(params(TARGET, "third.zip", md5 = null))
+        awaitState<DownloadState.Completed>(third)
+        coordinator.dismiss(third)
+        assertEquals(1, notificationsHidden.get())
+        assertTrue(state(second) is DownloadState.Paused)
+        coordinator.cancel(second)
+        assertEquals(2, notificationsHidden.get())
     }
 
     @Test fun the_time_limit_does_not_lose_a_file_that_is_being_verified() = runBlocking<Unit> {
@@ -392,6 +559,129 @@ class DownloadCoordinatorTest {
             awaitState<DownloadState.Failed>(tooLarge).failure,
         )
         assertEquals("a good old file", fileOf(TARGET).readText())
+    }
+
+    @Test fun an_existing_file_survives_on_a_drive_that_cannot_hold_the_new_one() = runBlocking<Unit> {
+        fileOf(TARGET).writeText("a good old file")
+        targetOf(TARGET).onResize = { throw FileTarget.failure(StorageTrouble.FILE_TOO_LARGE) }
+        val failed = awaitState<DownloadState.Failed>(coordinator.start(params())!!)
+        assertEquals(StorageTrouble.FILE_TOO_LARGE, (failed.failure as DownloadFailure.Storage).trouble)
+        assertFalse(failed.fileRemains)
+        assertEquals("a good old file", fileOf(TARGET).readText())
+        assertTrue(records.all().isEmpty())
+    }
+
+    @Test fun a_download_leaves_room_for_what_the_others_on_the_same_storage_still_need() = runBlocking<Unit> {
+        slowDown()
+        val room = TestFirmware.SIZE * 3 / 2
+        targetOf(TARGET).room = room
+        targetOf(OTHER_TARGET).room = room
+        val first = coordinator.start(params())!!
+        awaitServed(4 * MIB)
+        coordinator.pauseAll()
+        val paused = state(first) as DownloadState.Paused
+        val second = params(OTHER_TARGET, "other.zip", md5 = null)
+        val failure = awaitState<DownloadState.Failed>(coordinator.start(second)!!).failure as DownloadFailure.NoSpace
+        assertTrue("$failure", failure.needed in TestFirmware.SIZE + 1..2 * TestFirmware.SIZE - paused.bytesDownloaded)
+        assertEquals(room, failure.free)
+
+        fileOf(OTHER_TARGET).createNewFile()
+        targetOf(OTHER_TARGET).volume = 2L
+        cdn.beforePiece = { _, _ -> }
+        awaitState<DownloadState.Completed>(startWhenFree(second))
+        assertTrue("the first one still waits", state(first) is DownloadState.Paused)
+    }
+
+    @Test fun a_waiting_download_keeps_its_data_when_others_have_filled_the_storage() = runBlocking<Unit> {
+        slowDown()
+        val id = coordinator.start(params())!!
+        awaitServed(TestFirmware.SIZE / 4)
+        coordinator.pauseAll()
+        awaitTrue("everything is stored") { savedBytes() == (state(id) as DownloadState.Paused).bytesDownloaded }
+        val saved = savedBytes()!!
+        val requests = cdn.requests.size
+        // Enough to begin with, but not for the rest.
+        targetOf(TARGET).spare = { TestFirmware.SIZE - saved - 1 }
+        coordinator.resume(id)
+        awaitTrue("it says why") { (state(id) as? DownloadState.Paused)?.reason == PauseReason.NO_SPACE }
+        assertFalse(state(id)!!.isRunning)
+        assertEquals("nothing is fetched for nothing", requests, cdn.requests.size)
+        assertEquals(saved, savedBytes())
+
+        targetOf(TARGET).spare = { TestFirmware.SIZE }
+        cdn.beforePiece = { _, _ -> }
+        coordinator.resume(id)
+        awaitState<DownloadState.Completed>(id)
+        TestFirmware.assertComplete(fileOf(TARGET))
+    }
+
+    @Test fun a_file_that_has_all_its_room_already_needs_none_after_a_restart_either() = runBlocking<Unit> {
+        slowDown()
+        targetOf(TARGET).allocates = true
+        val id = coordinator.start(params())!!
+        awaitServed(4 * MIB)
+        coordinator.pauseAll()
+        awaitTrue("it is saved") { savedBytes() != null }
+        killAndRestart()
+        awaitState<DownloadState.Paused>(id)
+        targetOf(OTHER_TARGET).room = TestFirmware.SIZE
+        cdn.beforePiece = { _, _ -> }
+        awaitState<DownloadState.Completed>(coordinator.start(params(OTHER_TARGET, "other.zip", md5 = null))!!)
+        targetOf(TARGET).spare = { -1 }
+        coordinator.resume(id)
+        awaitState<DownloadState.Completed>(id)
+    }
+
+    @Test fun a_file_that_the_user_has_deleted_is_not_called_undeletable() = runBlocking<Unit> {
+        slowDown()
+        // The access of the app ends with the document, and the open file has no name any more.
+        targetOf(TARGET).onSync = {
+            targetOf(TARGET).isOutOfReach = true
+            throw FileTarget.failure(StorageTrouble.GONE)
+        }
+        val id = coordinator.start(params())!!
+        awaitServed(4 * MIB)
+        time.advance(30_000)
+        val failed = awaitState<DownloadState.Failed>(id)
+        assertEquals(StorageTrouble.GONE, (failed.failure as DownloadFailure.Storage).trouble)
+        assertFalse(failed.fileRemains)
+        assertTrue("there is nothing left to warn of", records.all().isEmpty())
+    }
+
+    @Test fun a_file_that_is_gone_when_the_user_continues_is_not_called_undeletable_either() = runBlocking<Unit> {
+        val id = leave(TARGET, written = 4 * MIB)
+        awaitState<DownloadState.Paused>(id)
+        targetOf(TARGET).isOutOfReach = true
+        coordinator.resume(id)
+        val failed = awaitState<DownloadState.Failed>(id)
+        assertEquals(StorageTrouble.GONE, (failed.failure as DownloadFailure.Storage).trouble)
+        assertFalse(failed.fileRemains)
+        // It may have been moved, so there is a note until the user has seen the card.
+        assertNull(records.all().single().saved)
+        coordinator.dismiss(id)
+        awaitTrue("then nobody needs it any more") { records.all().isEmpty() }
+    }
+
+    @Test fun a_cancelled_download_claims_no_room_while_it_takes_long_to_end() = runBlocking<Unit> {
+        val release = AtomicBoolean()
+        targetOf(TARGET).onWrite = { if (cdn.served.get() > 8 * MIB) while (!release.get()) Thread.sleep(2) }
+        val cancelled = coordinator.start(params())!!
+        awaitServed(8 * MIB + 1)
+        coordinator.cancel(cancelled)
+        targetOf(OTHER_TARGET).room = TestFirmware.SIZE
+        val next = coordinator.start(params(OTHER_TARGET, "other.zip", md5 = null))!!
+        awaitState<DownloadState.Completed>(next)
+        release.set(true)
+    }
+
+    @Test fun a_download_that_was_refused_or_is_over_claims_no_room() = runBlocking<Unit> {
+        targetOf(TARGET).room = MIB
+        assertTrue(awaitState<DownloadState.Failed>(coordinator.start(params())!!).failure is DownloadFailure.NoSpace)
+        targetOf(OTHER_TARGET).room = TestFirmware.SIZE
+        awaitState<DownloadState.Completed>(coordinator.start(params(OTHER_TARGET, "other.zip", md5 = null))!!)
+        targetOf(TARGET).room = TestFirmware.SIZE
+        fileOf(TARGET).createNewFile()
+        awaitState<DownloadState.Completed>(startWhenFree(params()))
     }
 
     @Test fun data_that_the_storage_has_lost_ends_the_download_as_soon_as_it_pauses() = runBlocking<Unit> {
@@ -621,7 +911,7 @@ class DownloadCoordinatorTest {
         cdn.checksum = null
         // Other apps fill the storage in the meantime.
         targetOf(TARGET).onRead = { input ->
-            targetOf(TARGET).isFull = true
+            targetOf(TARGET).spare = { 0 }
             input
         }
         val id = coordinator.start(params(md5 = WRONG_MD5))!!
@@ -880,6 +1170,347 @@ class DownloadCoordinatorTest {
         assertNull("the file is complete now", state("old"))
     }
 
+    @Test fun a_stopped_download_goes_on_where_it_was_after_the_app_was_killed() = runBlocking<Unit> {
+        for (stop in listOf({ coordinator.pauseAll() }, { network.value = OFFLINE }, { network.value = MOBILE })) {
+            network.value = WIFI
+            cdn.served.set(0)
+            val id = startWhenFree(params())
+            awaitServed(TestFirmware.SIZE / 3)
+            stop()
+            awaitTrue("everything on the card is saved") {
+                (state(id) as? DownloadState.Paused)?.bytesDownloaded.let { it != null && it == savedBytes() }
+            }
+            val saved = savedBytes()!!
+            assertTrue("$saved bytes", saved > TestFirmware.SIZE / 4)
+
+            killAndRestart()
+            network.value = WIFI
+            val card = awaitState<DownloadState.Paused>(id)
+            assertEquals(PauseReason.APP_CLOSED, card.reason)
+            assertEquals(saved to TestFirmware.SIZE, card.bytesDownloaded to card.totalBytes)
+            assertEquals("firmware.zip", card.params.displayName)
+            assertNull("it is still the same firmware", coordinator.start(params(OTHER_TARGET)))
+            delay(100)
+            assertEquals("the user decides", 0L, cdn.served.get())
+
+            val services = serviceStarts.get()
+            coordinator.resume(id)
+            assertEquals(FileCheck.VERIFIED, awaitState<DownloadState.Completed>(id).check)
+            assertEquals(services + 1, serviceStarts.get())
+            TestFirmware.assertComplete(fileOf(TARGET))
+            assertTrue("${cdn.served} bytes for the rest", cdn.served.get() - (TestFirmware.SIZE - saved) in 0..MIB)
+            awaitTrue("nothing is noted any more") { records.all().isEmpty() }
+            fileOf(TARGET).delete()
+            fileOf(TARGET).createNewFile()
+        }
+    }
+
+    @Test fun a_download_that_was_killed_while_it_ran_goes_on_from_its_last_save() = runBlocking<Unit> {
+        slowDown()
+        val id = coordinator.start(params())!!
+        awaitServed(20 * MIB)
+        assertNull("so far there is none", savedBytes())
+        time.advance(30_000)
+        awaitTrue("half a minute has passed") { savedBytes() != null }
+        val served = cdn.served.get()
+        awaitServed(served + 10 * MIB)
+        killAndRestart()
+        val card = awaitState<DownloadState.Paused>(id)
+        assertTrue("${card.bytesDownloaded}", card.bytesDownloaded in 10 * MIB..served)
+        cdn.beforePiece = { _, _ -> }
+        coordinator.resume(id)
+        awaitState<DownloadState.Completed>(id)
+        TestFirmware.assertComplete(fileOf(TARGET))
+    }
+
+    @Test fun a_complete_file_only_has_to_be_verified_after_the_app_was_killed() = runBlocking<Unit> {
+        val hold = AtomicBoolean(true)
+        targetOf(TARGET).onRead = { while (hold.get()) Thread.sleep(2); it }
+        val id = coordinator.start(params())!!
+        awaitState<DownloadState.Verifying>(id)
+        killAndRestart()
+        hold.set(false)
+        network.value = OFFLINE
+        assertEquals(TestFirmware.SIZE, awaitState<DownloadState.Paused>(id).bytesDownloaded)
+        coordinator.resume(id)
+        assertEquals(FileCheck.VERIFIED, awaitState<DownloadState.Completed>(id).check)
+        assertEquals(0L, cdn.served.get())
+    }
+
+    @Test fun a_second_copy_goes_on_as_such_and_nothing_of_the_first_one_counts() = runBlocking<Unit> {
+        cdn.checksum = null
+        val id = coordinator.start(params(md5 = WRONG_MD5))!!
+        slowDownAfter { _, _ -> }
+        awaitTrue("the second copy begins") { (state(id) as? DownloadState.Active)?.repeated == true }
+        assertNull(savedBytes())
+        awaitServed(TestFirmware.SIZE + 10 * MIB)
+        coordinator.pauseAll()
+        awaitTrue("it is saved") { savedBytes() != null }
+        assertTrue("${savedBytes()}", savedBytes()!! < TestFirmware.SIZE)
+
+        killAndRestart()
+        assertTrue(awaitState<DownloadState.Paused>(id).repeated)
+        // It overwrites the first copy, so it does not depend on any room.
+        targetOf(TARGET).spare = { 0 }
+        cdn.beforePiece = { _, _ -> }
+        coordinator.resume(id)
+        assertTrue(awaitState<DownloadState.Failed>(id).failure is DownloadFailure.WrongChecksum)
+        assertTrue("no third copy", cdn.served.get() < TestFirmware.SIZE)
+    }
+
+    @Test fun only_a_document_that_is_as_it_was_left_can_be_completed() = runBlocking<Unit> {
+        val id = leave(TARGET, written = 4 * MIB)
+        RandomAccessFile(fileOf(TARGET), "rw").use { it.setLength(TestFirmware.SIZE - 1) }
+        assertEquals(DownloadState.Leftover("firmware.zip", TARGET), awaitState<DownloadState.Leftover>(id))
+
+        killAndRestart()
+        RandomAccessFile(fileOf(TARGET), "rw").use { it.setLength(TestFirmware.SIZE) }
+        targetOf(TARGET).isOutOfReach = true
+        awaitState<DownloadState.Leftover>(id)
+
+        // It was on a memory card, which is back in its slot when the app is started again.
+        killAndRestart()
+        awaitState<DownloadState.Paused>(id)
+
+        killAndRestart()
+        fileOf(TARGET).delete()
+        coordinator.jobs
+        awaitTrue("nobody needs the note any more") { records.all().isEmpty() }
+        assertTrue(coordinator.jobs.value.isEmpty())
+    }
+
+    @Test fun a_file_that_is_deleted_while_its_download_waits_is_the_reason_when_that_goes_on() = runBlocking<Unit> {
+        // Nothing else would show it, because no checksum is known.
+        cdn.checksum = null
+        val id = coordinator.start(params(md5 = null))!!
+        awaitServed(TestFirmware.SIZE / 3)
+        network.value = OFFLINE
+        awaitTrue("the pass has ended") { savedBytes() == (state(id) as? DownloadState.Paused)?.bytesDownloaded }
+        assertTrue(fileOf(TARGET).delete())
+        network.value = WIFI
+        val failed = awaitState<DownloadState.Failed>(id)
+        assertEquals(StorageTrouble.GONE, (failed.failure as DownloadFailure.Storage).trouble)
+        assertFalse(failed.fileRemains)
+        assertFalse("no file with holes is left behind", fileOf(TARGET).exists())
+    }
+
+    @Test fun a_drive_that_is_missing_when_the_download_goes_on_does_not_cost_the_progress() = runBlocking<Unit> {
+        val id = leave(TARGET, written = 4 * MIB)
+        awaitState<DownloadState.Paused>(id)
+        targetOf(TARGET).isMounted = false
+        coordinator.resume(id)
+        assertEquals(StorageTrouble.GONE, (awaitState<DownloadState.Failed>(id).failure as DownloadFailure.Storage).trouble)
+        delay(100)
+        assertEquals("the next run of the app can go on", 4 * MIB, savedBytes())
+    }
+
+    @Test fun a_download_waits_for_the_storage_it_is_on() = runBlocking<Unit> {
+        // The phone was only just switched on, or the memory card is not in its slot.
+        val id = leave(TARGET, written = 4 * MIB)
+        targetOf(TARGET).isMounted = false
+        coordinator.jobs
+        delay(300)
+        assertNull(state(id))
+        assertEquals(4 * MIB, savedBytes())
+        targetOf(TARGET).isMounted = true
+        assertEquals(4 * MIB, awaitState<DownloadState.Paused>(id).bytesDownloaded)
+    }
+
+    @Test fun a_cancelled_download_does_not_come_back_when_the_app_is_killed_before_it_is_over() = runBlocking<Unit> {
+        slowDown()
+        val release = AtomicBoolean()
+        val id = coordinator.start(params())!!
+        awaitServed(4 * MIB)
+        time.advance(30_000)
+        awaitTrue("it is saved") { savedBytes() != null }
+        targetOf(TARGET).onWrite = { while (!release.get()) Thread.sleep(2) }
+        coordinator.cancel(id)
+        awaitTrue("the note does not wait for the slow storage") { savedBytes() == null }
+        killAndRestart()
+        release.set(true)
+        awaitState<DownloadState.Leftover>(id)
+    }
+
+    @Test fun a_later_run_still_knows_the_checksum_that_only_the_cdn_has_named() = runBlocking<Unit> {
+        cdn.checksum = null
+        val good = leave(TARGET, written = 4 * MIB) { it.copy(expectedMd5 = null, cdnMd5 = TestFirmware.md5) }
+        val bad = leave(OTHER_TARGET, written = 4 * MIB) { it.copy(expectedMd5 = null, cdnMd5 = WRONG_MD5) }
+        for (id in listOf(good, bad)) {
+            awaitState<DownloadState.Paused>(id)
+            coordinator.resume(id)
+        }
+        assertEquals(FileCheck.VERIFIED, awaitState<DownloadState.Completed>(good).check)
+        assertTrue(awaitState<DownloadState.Failed>(bad).failure is DownloadFailure.WrongChecksum)
+    }
+
+    @Test fun a_server_that_ignores_a_range_once_does_not_cost_what_an_earlier_run_has_fetched() = runBlocking<Unit> {
+        val probes = AtomicInteger()
+        cdn.intercept = {
+            cdn.supportsRanges = it.header("Range") != "bytes=0-0" || probes.incrementAndGet() > 3
+            null
+        }
+        val id = leave(TARGET, written = 40 * MIB)
+        awaitState<DownloadState.Paused>(id)
+        coordinator.resume(id)
+        awaitState<DownloadState.Completed>(id)
+        assertTrue("${cdn.served} bytes", cdn.served.get() <= TestFirmware.SIZE - 39 * MIB)
+    }
+
+    @Test fun a_download_of_an_earlier_run_can_be_cancelled() = runBlocking<Unit> {
+        val id = leave(TARGET, written = 4 * MIB)
+        awaitState<DownloadState.Paused>(id)
+        coordinator.cancel(id)
+        assertNull(state(id))
+        awaitTrue("the file is deleted") { !fileOf(TARGET).exists() }
+        awaitTrue("the record is gone") { records.all().isEmpty() }
+    }
+
+    @Test fun a_signed_link_is_never_saved() = runBlocking<Unit> {
+        val link = "https://cdn.test/file.zip"
+        for ((source, isSaved) in listOf(
+            GATE to true,
+            link to true,
+            "$link?Expires=1798110000&Signature=secret" to false,
+            // This one names only how long it lives, and not until when.
+            "$link?x-oss-expires=3600&x-oss-signature=secret" to false,
+        )) {
+            slowDown()
+            cdn.served.set(0)
+            val id = startWhenFree(params().copy(sourceUrl = source))
+            awaitServed(4 * MIB)
+            time.advance(30_000)
+            awaitServed(12 * MIB)
+            coordinator.pauseAll()
+            settledRequests()
+            assertEquals(isSaved, savedBytes() != null)
+            val notes = File(storage, NOTES).readText()
+            assertTrue(notes, "/1.zip" !in notes && "secret" !in notes)
+            coordinator.cancel(id)
+            awaitTrue("the file is deleted") { !fileOf(TARGET).exists() }
+        }
+    }
+
+    @Test fun what_may_not_have_reached_the_storage_is_not_claimed() = runBlocking<Unit> {
+        slowDown()
+        targetOf(TARGET).canSync = false
+        val id = coordinator.start(params())!!
+        awaitServed(4 * MIB)
+        time.advance(30_000)
+        awaitServed(12 * MIB)
+        coordinator.pauseAll()
+        settledRequests()
+        assertNull(savedBytes())
+        killAndRestart()
+        awaitState<DownloadState.Leftover>(id)
+    }
+
+    @Test fun a_download_that_is_over_is_not_offered_again_only_because_its_file_could_not_be_deleted() = runBlocking<Unit> {
+        slowDown()
+        targetOf(TARGET).deletable = false
+        val id = coordinator.start(params())!!
+        awaitServed(4 * MIB)
+        time.advance(30_000)
+        awaitTrue("it is saved") { savedBytes() != null }
+        targetOf(TARGET).spare = { 0 }
+        assertTrue(awaitState<DownloadState.Failed>(id).fileRemains)
+        killAndRestart()
+        awaitState<DownloadState.Leftover>(id)
+    }
+
+    @Test fun a_download_of_an_earlier_run_still_asks_before_it_uses_mobile_data_unless_it_began_there() = runBlocking<Unit> {
+        network.value = MOBILE
+        val careful = leave(TARGET, written = 4 * MIB)
+        val generous = leave(OTHER_TARGET, written = 4 * MIB) { it.copy(usesAnyNetwork = true) }
+        for (id in listOf(careful, generous)) {
+            awaitState<DownloadState.Paused>(id)
+            coordinator.resume(id)
+        }
+        awaitState<DownloadState.Completed>(generous)
+        assertEquals(PauseReason.MOBILE_DATA_ONLY, (state(careful) as DownloadState.Paused).reason)
+        coordinator.resume(careful)
+        awaitState<DownloadState.Completed>(careful)
+        TestFirmware.assertComplete(fileOf(TARGET))
+    }
+
+    @Test fun a_card_does_not_fall_behind_when_the_user_is_faster_than_the_network() = runBlocking<Unit> {
+        network.value = MOBILE
+        // One change can only overtake another where the processor is busy with other things, and even there it is rare.
+        val isBusy = AtomicBoolean(true)
+        repeat(3 * Runtime.getRuntime().availableProcessors()) {
+            thread(isDaemon = true) { while (isBusy.get()) Thread.onSpinWait() }
+        }
+        try {
+            repeat(600) { round ->
+                useStorage(File(temporary.root, "round-$round").apply { mkdir() })
+                val id = leave(TARGET, written = 1)
+                while (state(id) == null) Thread.onSpinWait()
+                coordinator.resume(id)
+                awaitTrue("it asks, round $round") {
+                    (state(id) as? DownloadState.Paused)?.reason == PauseReason.MOBILE_DATA_ONLY
+                }
+                coordinator.cancel(id)
+            }
+        } finally {
+            isBusy.set(false)
+        }
+    }
+
+    @Test fun a_download_of_an_earlier_run_keeps_its_claim_on_the_storage() = runBlocking<Unit> {
+        cdn.checksum = null
+        awaitState<DownloadState.Paused>(leave(TARGET, written = 4 * MIB))
+        targetOf(OTHER_TARGET).room = TestFirmware.SIZE
+        val other = coordinator.start(params(OTHER_TARGET, "other.zip", md5 = "0".repeat(32)))!!
+        assertEquals(
+            DownloadFailure.NoSpace(needed = 2 * TestFirmware.SIZE - 4 * MIB, free = TestFirmware.SIZE),
+            awaitState<DownloadState.Failed>(other).failure,
+        )
+    }
+
+    @Test fun without_a_checksum_a_later_run_still_notices_that_the_file_was_replaced() = runBlocking<Unit> {
+        cdn.checksum = null
+        cdn.tag = { "\"second\"" }
+        val id = leave(TARGET, written = 4 * MIB) { it.copy(expectedMd5 = null, etag = "\"first\"") }
+        awaitState<DownloadState.Paused>(id)
+        coordinator.resume(id)
+        assertEquals(DownloadFailure.FileReplaced, awaitState<DownloadState.Failed>(id).failure)
+    }
+
+    @Test fun the_notification_of_an_earlier_run_goes_when_it_no_longer_holds() = runBlocking<Unit> {
+        // There was nothing left to do, so it can only tell that a download is complete.
+        coordinator.jobs
+        delay(100)
+        assertEquals(0, notificationsHidden.get())
+
+        killAndRestart()
+        val id = leave(TARGET, written = 4 * MIB)
+        awaitState<DownloadState.Paused>(id)
+        delay(100)
+        assertEquals("the download still waits for the user", 0, notificationsHidden.get())
+
+        killAndRestart()
+        targetOf(TARGET).isOutOfReach = true
+        awaitState<DownloadState.Leftover>(id)
+        awaitTrue("nobody can continue it") { notificationsHidden.get() == 1 }
+
+        // What this run of the app has to tell is not outdated, however long the answer about an old file takes.
+        killAndRestart()
+        targetOf(TARGET).isOutOfReach = true
+        val release = AtomicBoolean()
+        targetOf(TARGET).onExists = { while (!release.get()) Thread.sleep(2) }
+        awaitState<DownloadState.Completed>(coordinator.start(params(OTHER_TARGET, "other.zip", md5 = null))!!)
+        release.set(true)
+        awaitState<DownloadState.Leftover>(id)
+        delay(100)
+        assertEquals(0, notificationsHidden.get())
+    }
+
+    @Test fun the_time_limit_does_not_change_why_a_download_waits_for_the_user() = runBlocking<Unit> {
+        val id = leave(TARGET, written = 4 * MIB)
+        awaitState<DownloadState.Paused>(id)
+        coordinator.pauseAll()
+        assertEquals(PauseReason.APP_CLOSED, (state(id) as DownloadState.Paused).reason)
+    }
+
     @Test fun finished_downloads_leave_no_record() = runBlocking<Unit> {
         val id = coordinator.start(params())!!
         awaitState<DownloadState.Completed>(id)
@@ -890,6 +1521,49 @@ class DownloadCoordinatorTest {
     }
 
     // ---- helpers ----
+
+    private fun useStorage(folder: File) {
+        storage = folder
+        records = DownloadRecords(File(folder, NOTES))
+        targets.clear()
+        run = null
+    }
+
+    /** Ends this run of the app without a warning. The next one finds what the storage holds at this moment. */
+    private suspend fun killAndRestart() {
+        val killed = coordinator
+        val copy = temporary.newFolder()
+        // The notes come first, because the documents have to hold at least what these say.
+        val files = storage.listFiles().orEmpty().filter { it.isFile && !it.name.endsWith(".new") }
+        files.sortedByDescending { it.name == NOTES }.forEach { it.copyTo(File(copy, it.name)) }
+        killed.jobs.value.keys.forEach(killed::cancel)
+        delay(100)
+        cdn.served.set(0)
+        notificationsHidden.set(0)
+        useStorage(copy)
+    }
+
+    /** What an earlier run of the app has left of a download. Returns its id. */
+    private fun leave(
+        uri: Uri, written: Long, change: (DownloadRecords.Saved) -> DownloadRecords.Saved = { it },
+    ): String {
+        RandomAccessFile(fileOf(uri), "rw").use { file ->
+            file.setLength(TestFirmware.SIZE)
+            val data = ByteArray(written.toInt())
+            TestFirmware.fill(data, data.size, 0)
+            file.write(data)
+        }
+        val half = TestFirmware.SIZE / 2
+        val saved = DownloadRecords.Saved(
+            "https://cdn.test/file.zip", TestFirmware.SIZE, TestFirmware.md5, cdnMd5 = null, etag = null,
+            parts = listOf(SegmentTable.Part(0, half - 1, written), SegmentTable.Part(half, TestFirmware.SIZE - 1, 0)),
+            volume = 1L, hasRoom = false, repeated = false, usesAnyNetwork = false,
+        )
+        records.put(DownloadRecords.Record("$uri", "$uri", uri.lastPathSegment!!, started = true, change(saved)))
+        return "$uri"
+    }
+
+    private fun savedBytes(): Long? = records.all().singleOrNull()?.saved?.parts?.sumOf { it.written }
 
     private fun newCoordinator(dispatcher: CoroutineDispatcher = Dispatchers.IO) = DownloadCoordinator(
         createEngine = { DownloadEngine(cdn.client, cdn.client, Dispatchers.IO, time::nowMs, time::pause) },
@@ -907,7 +1581,7 @@ class DownloadCoordinatorTest {
     )
 
     private fun targetOf(uri: Uri): FileTarget =
-        targets.computeIfAbsent(uri) { FileTarget(File(temporary.root, it.lastPathSegment!!).apply { createNewFile() }) }
+        targets.computeIfAbsent(uri) { FileTarget(File(storage, it.lastPathSegment!!).apply { createNewFile() }) }
     private fun fileOf(uri: Uri): File = targetOf(uri).file
 
     private fun params(target: Uri = TARGET, name: String = "firmware.zip", md5: String? = TestFirmware.md5) =
@@ -988,6 +1662,7 @@ class DownloadCoordinatorTest {
 
     private companion object {
         const val MIB = 1L shl 20
+        const val NOTES = "downloads.json"
         const val WRONG_MD5 = "0123456789abcdef0123456789abcdef"
         val TARGET: Uri = Uri.parse("content://docs/firmware.zip")
         val OTHER_TARGET: Uri = Uri.parse("content://docs/other.zip")

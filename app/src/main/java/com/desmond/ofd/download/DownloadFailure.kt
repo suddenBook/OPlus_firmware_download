@@ -8,7 +8,7 @@ sealed interface DownloadFailure {
     /** Technical text for the error report. The screen explains the failure in its own words. */
     val detail: String
 
-    /** The package does not fit. The document was left alone. */
+    /** The package does not fit. The document was left alone. [needed] includes the reserve and what other downloads need. */
     data class NoSpace(val needed: Long, val free: Long) : DownloadFailure {
         override val detail get() = "Needs $needed bytes, $free free"
     }
@@ -35,6 +35,9 @@ sealed interface DownloadFailure {
     data class Unexpected(override val detail: String) : DownloadFailure
 }
 
+/** The user, or another app, has taken the file away. */
+internal val DownloadFailure.isLostFile get() = this is DownloadFailure.Storage && trouble == StorageTrouble.GONE
+
 enum class StorageTrouble {
     FULL,
 
@@ -43,6 +46,9 @@ enum class StorageTrouble {
 
     /** The provider does not let the app write to the document, or not for long enough. */
     NO_ACCESS,
+
+    /** The document was there when the download began. It has been moved or deleted since, or its drive is gone. */
+    GONE,
     OTHER,
 }
 

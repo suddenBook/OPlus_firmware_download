@@ -44,6 +44,22 @@ class DownloadNotificationsTest {
         assertEquals(context.getString(R.string.download_complete), textFor(completed))
     }
 
+    @Test fun a_tap_clears_only_what_waits_for_nothing_any_more() {
+        val completed = DownloadState.Completed(PARAMS, FileCheck.VERIFIED)
+        val failed = DownloadState.Failed(PARAMS, DownloadFailure.Unexpected(""))
+        assertTrue(isClearedByTap(completed, failed))
+        assertFalse(isClearedByTap(completed, active(speed = 1)))
+        for (reason in PauseReason.entries) {
+            assertFalse("$reason", isClearedByTap(completed, DownloadState.Paused(PARAMS, 1, 4, reason)))
+        }
+    }
+
+    @Test fun it_appears_at_once() {
+        // Android otherwise holds back the notification of such a service for 10 seconds.
+        val behavior = Notification::class.java.getDeclaredField("mFgsDeferBehavior").apply { isAccessible = true }
+        assertEquals(Notification.FOREGROUND_SERVICE_IMMEDIATE, behavior.getInt(notificationFor(active(speed = 1))))
+    }
+
     @Test fun nobody_is_told_to_wait_for_wifi_while_a_hotspot_provides_one() {
         for (language in listOf("en", "zh-Hans-CN", "zh-Hant-TW")) {
             val configuration = Configuration(context.resources.configuration)
@@ -67,10 +83,14 @@ class DownloadNotificationsTest {
 
     private fun active(speed: Long) = DownloadState.Active(PARAMS, 1L shl 30, 4L shl 30, speed)
 
-    private fun textFor(vararg states: DownloadState): String {
-        val jobs = states.mapIndexed { i, state -> DownloadCoordinator.DownloadJob("$i", state) }
-        return DownloadNotifications.build(context, jobs).extras.getCharSequence(Notification.EXTRA_TEXT).toString()
-    }
+    private fun textFor(vararg states: DownloadState): String =
+        notificationFor(*states).extras.getCharSequence(Notification.EXTRA_TEXT).toString()
+
+    private fun isClearedByTap(vararg states: DownloadState): Boolean =
+        notificationFor(*states).flags and Notification.FLAG_AUTO_CANCEL != 0
+
+    private fun notificationFor(vararg states: DownloadState): Notification =
+        DownloadNotifications.build(context, states.mapIndexed { i, state -> DownloadCoordinator.DownloadJob("$i", state) })
 
     private companion object {
         val PARAMS = DownloadParams("", Uri.EMPTY, "a.zip", 4L shl 30, null)

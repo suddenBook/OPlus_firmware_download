@@ -226,11 +226,104 @@ class DownloadEngineRecoveryTest {
         }
     }
 
-    @Test fun a_full_storage_that_still_accepts_data_is_noticed_on_the_way() = runBlocking {
-        cdn.beforePiece = { _, _ -> if (cdn.served.get() > 10 * MIB) target.isFull = true }
+    @Test fun a_storage_that_others_fill_is_noticed_on_the_way() = runBlocking {
+        target.spare = { if (cdn.served.get() > 10 * MIB) 0 else 1L shl 30 }
         val failure = (download() as Outcome.Failed).failure as DownloadFailure.Storage
         assertEquals(StorageTrouble.FULL, failure.trouble)
-        assertTrue("not only at the end", cdn.served.get() < TestFirmware.SIZE)
+        assertTrue("not only at the end", cdn.served.get() < TestFirmware.SIZE / 2)
+    }
+
+    @Test fun a_download_never_takes_more_than_the_storage_can_spare_however_late_that_counts() = runBlocking {
+        for (countsAtOnce in listOf(true, false)) {
+            val transfer = Transfer()
+            val storage = SlowlyCountingStorage(spare = 40 * MIB, countsAtOnce)
+            val failure = (download(transfer) as Outcome.Failed).failure as DownloadFailure.Storage
+            assertEquals(StorageTrouble.FULL, failure.trouble)
+            // Each connection may have one more piece in its hands.
+            val limit = 40 * MIB + 4 * DownloadEngine.BUFFER_BYTES
+            assertTrue("${storage.written} bytes written", storage.written.get() in 30 * MIB..limit)
+        }
+    }
+
+    @Test fun not_even_64_connections_overrun_what_the_storage_can_spare() = runBlocking {
+        val large = FakeCdn(size = 1L shl 30).apply { checksum = null }
+        val storage = SlowlyCountingStorage(spare = 40 * MIB, countsAtOnce = false)
+        val busy = ConcurrentHashMap.newKeySet<Thread>()
+        val count = target.onWrite
+        target.onWrite = {
+            busy += Thread.currentThread()
+            count(it)
+        }
+        val outcome = DownloadEngine.create(large.client)
+            .download("https://cdn.test/large.zip", target, transfer, 1L shl 30, null) {}
+        assertEquals(StorageTrouble.FULL, ((outcome as Outcome.Failed).failure as DownloadFailure.Storage).trouble)
+        assertTrue("${busy.size} connections", busy.size > 32)
+        val limit = 40 * MIB + 64 * DownloadEngine.BUFFER_BYTES
+        assertTrue("${storage.written} bytes written", storage.written.get() in 30 * MIB..limit)
+    }
+
+    @Test fun only_so_much_waits_in_memory_however_much_room_there_is() = runBlocking {
+        // Another download on the same storage cannot know of it, and with a slow drive the wait for it gets long.
+        val large = FakeCdn(size = 400 * MIB).apply { checksum = null }
+        val storage = SlowlyCountingStorage(spare = 1L shl 40, countsAtOnce = false)
+        val waiting = AtomicLong()
+        val synced = AtomicLong()
+        val count = target.onWrite
+        target.onWrite = {
+            count(it)
+            waiting.accumulateAndGet(storage.written.get() - synced.get(), ::maxOf)
+        }
+        val sync = target.onSync
+        target.onSync = {
+            val before = storage.written.get()
+            sync()
+            synced.set(before)
+        }
+        val outcome = DownloadEngine.create(large.client)
+            .download("https://cdn.test/large.zip", target, transfer, 400 * MIB, null) {}
+        assertEquals(Outcome.Complete, outcome)
+        assertTrue("${waiting.get() / MIB} MiB", waiting.get() < 200 * MIB)
+        assertTrue("${storage.syncs} syncs", storage.syncs.get() in 3..6)
+    }
+
+    @Test fun looking_after_the_storage_costs_little() = runBlocking {
+        // Enough room for the file, but not enough to believe a storage that has not counted everything yet.
+        for (countsAtOnce in listOf(true, false)) {
+            val storage = SlowlyCountingStorage(spare = TestFirmware.SIZE + 8 * MIB, countsAtOnce)
+            assertEquals(Outcome.Complete, download(Transfer()))
+            assertTrue("${storage.looks} looks", storage.looks.get() in 3..20)
+            assertTrue("${storage.syncs} syncs", storage.syncs.get() in 1..8)
+        }
+        val large = SlowlyCountingStorage(spare = 10 * TestFirmware.SIZE, countsAtOnce = true)
+        assertEquals(Outcome.Complete, download(Transfer()))
+        assertEquals("only at the end", 1, large.syncs.get())
+    }
+
+    @Test fun a_file_that_has_all_its_room_already_does_not_depend_on_what_is_left() = runBlocking {
+        target.allocates = true
+        target.spare = { 0 }
+        assertEquals(Outcome.Complete, download())
+        TestFirmware.assertComplete(target.file)
+    }
+
+    @Test fun a_full_storage_gets_its_room_back_before_the_document_is_closed() = runBlocking {
+        // Android's own provider crashes if it finds no room at that moment, and takes the app with it.
+        val sizes = ConcurrentLinkedQueue<Long>()
+        target.onClose = { sizes += target.file.length() }
+        target.spare = { if (transfer.written > 30 * MIB) 0 else 1L shl 30 }
+        assertTrue(download() is Outcome.Failed)
+        val lost = Transfer()
+        target.spare = { null }
+        target.onSync = { throw FileTarget.failure(StorageTrouble.FULL) }
+        assertTrue(download(lost) is Outcome.Failed)
+        assertEquals(listOf(0L, 0L), sizes.toList())
+
+        // An old file that nothing has replaced yet is not touched for that.
+        sizes.clear()
+        target.file.writeText("old content")
+        target.onResize = { if (it > 0) throw FileTarget.failure(StorageTrouble.FULL) }
+        assertTrue(download(Transfer()) is Outcome.Failed)
+        assertEquals("old content", target.file.readText())
     }
 
     @Test fun a_storage_that_blocks_for_long_is_not_called_a_silent_source() = runBlocking {
@@ -246,6 +339,86 @@ class DownloadEngineRecoveryTest {
         val outcome = engine.download(GATE, target, transfer, TestFirmware.SIZE, checksum) { progress.add(it) }
         assertEquals(Outcome.Complete, outcome)
         assertTrue(progress.none { it.stalled })
+    }
+
+    @Test fun a_file_that_was_deleted_during_a_pause_is_not_filled_up_from_the_middle() = runBlocking {
+        interruptAfter(40 * MIB)
+        // Android's own provider creates the document anew when it is opened for writing.
+        assertTrue(target.file.delete())
+        assertEquals(StorageTrouble.GONE, ((download() as Outcome.Failed).failure as DownloadFailure.Storage).trouble)
+        assertFalse(transfer.complete)
+        assertFalse("not even an empty file is left", target.file.exists())
+    }
+
+    @Test fun nothing_is_written_into_a_file_that_has_taken_the_place_of_the_own_one() = runBlocking {
+        interruptAfter(40 * MIB)
+        target.file.writeText("something else")
+        assertEquals(StorageTrouble.GONE, ((download() as Outcome.Failed).failure as DownloadFailure.Storage).trouble)
+        assertEquals("something else", target.file.readText())
+    }
+
+    @Test fun a_provider_that_cannot_set_the_size_can_be_continued_all_the_same() = runBlocking {
+        target.canResize = false
+        interruptAfter(40 * MIB)
+        assertEquals(Outcome.Complete, download())
+        TestFirmware.assertComplete(target.file)
+        assertServedOnce()
+    }
+
+    @Test fun a_storage_that_refuses_the_size_is_asked_only_once() = runBlocking {
+        val asked = AtomicInteger()
+        target.onResize = {
+            asked.incrementAndGet()
+            Thread.sleep(50)
+            throw FileTarget.failure(StorageTrouble.FULL)
+        }
+        assertTrue(download() is Outcome.Failed)
+        assertEquals(1, asked.get())
+    }
+
+    @Test fun nothing_is_claimed_any_more_once_the_storage_has_lost_something() = runBlocking {
+        val lost = AtomicBoolean()
+        val claims = AtomicInteger()
+        lateinit var transfer: Transfer
+        transfer = Transfer(onStored = { if (transfer.storageFailure != null) claims.incrementAndGet() })
+        target.spare = { if (cdn.served.get() > 30 * MIB) MIB else 1L shl 30 }
+        // The storage reports an error only once, and whoever asks next is told that all is well.
+        target.onSync = {
+            if (lost.compareAndSet(false, true)) {
+                time.advance(30_000)
+                throw FileTarget.failure(StorageTrouble.OTHER)
+            }
+        }
+        assertTrue(download(transfer) is Outcome.Failed)
+        assertEquals(0, claims.get())
+    }
+
+    @Test fun only_what_was_written_before_a_sync_counts_as_stored() = runBlocking {
+        val claims = ConcurrentLinkedQueue<Pair<Long, Long>>()
+        val before = AtomicLong()
+        lateinit var transfer: Transfer
+        transfer = Transfer(onStored = { claims += transfer.stored!!.sumOf { it.written } to before.get() })
+        // The other connections finish what they are writing while one waits for the storage.
+        target.onWrite = { Thread.sleep(3) }
+        target.onSync = {
+            before.set(transfer.written)
+            Thread.sleep(50)
+        }
+        // Half a minute passes with every tenth of the file.
+        val tenths = AtomicLong()
+        cdn.beforePiece = { _, _ ->
+            val now = cdn.served.get() * 10 / TestFirmware.SIZE
+            if (tenths.getAndUpdate { maxOf(it, now) } < now) time.advance(30_000)
+        }
+        assertEquals(Outcome.Complete, download(transfer))
+        assertTrue("${claims.size} times", claims.size in 5..12)
+        for ((claimed, written) in claims) assertTrue("$claimed of $written", claimed <= written)
+        assertEquals("the end is stored as well", TestFirmware.SIZE, claims.last().first)
+
+        target.canSync = false
+        val unsure = Transfer(onStored = { error("nobody knows that") })
+        assertEquals(Outcome.Complete, download(unsure))
+        assertNull(unsure.stored)
     }
 
     @Test fun a_storage_error_that_shows_only_at_the_end_is_not_taken_for_success() = runBlocking {
@@ -266,6 +439,21 @@ class DownloadEngineRecoveryTest {
         assertFalse(transfer.started)
     }
 
+    @Test fun the_room_has_to_suffice_for_the_reserve_and_for_other_downloads_as_well() = runBlocking {
+        target.reserve = 5 * MIB
+        target.volume = 7
+        val needed = TestFirmware.SIZE + 5 * MIB + 20 * MIB
+        suspend fun downloadInto(room: Long): Outcome {
+            target.room = room
+            return engine.download(
+                GATE, target, Transfer(), TestFirmware.SIZE, checksum,
+                neededByOthers = { volume -> if (volume == 7L) 20 * MIB else 0 },
+            ) {}
+        }
+        assertEquals(Outcome.Failed(DownloadFailure.NoSpace(needed, free = needed - 1)), downloadInto(needed - 1))
+        assertEquals(Outcome.Complete, downloadInto(needed))
+    }
+
     @Test fun the_old_content_stays_until_the_first_new_bytes_arrive() = runBlocking {
         target.file.writeText("old content")
         var announced = 0
@@ -283,6 +471,25 @@ class DownloadEngineRecoveryTest {
         assertEquals(Outcome.Complete, download(transfer))
         TestFirmware.assertComplete(target.file)
         assertEquals(1, announced)
+    }
+
+    @Test fun the_file_has_its_final_size_before_the_first_data_is_written() = runBlocking {
+        target.file.writeText("old content")
+        val sizes = ConcurrentHashMap.newKeySet<Long>()
+        target.onWrite = { sizes += target.file.length() }
+        assertEquals(Outcome.Complete, download())
+        assertEquals(setOf(TestFirmware.SIZE), sizes)
+        TestFirmware.assertComplete(target.file)
+    }
+
+    @Test fun a_drive_that_cannot_hold_the_file_says_so_before_anything_is_written() = runBlocking {
+        target.file.writeText("old content")
+        target.onResize = { throw FileTarget.failure(StorageTrouble.FILE_TOO_LARGE) }
+        val failure = (download() as Outcome.Failed).failure as DownloadFailure.Storage
+        assertEquals(StorageTrouble.FILE_TOO_LARGE, failure.trouble)
+        assertEquals(0, target.writes.get())
+        assertTrue("fetched ${cdn.served}", cdn.served.get() < TestFirmware.SIZE / 2)
+        assertEquals("old content", target.file.readText())
     }
 
     @Test fun cancelling_before_anything_was_written_leaves_the_old_content_alone() = runBlocking {
@@ -658,6 +865,37 @@ class DownloadEngineRecoveryTest {
         download()
         val progress = mutableListOf<Long>()
         assertEquals(TestFirmware.md5, engine.md5(target, progress::add))
+    }
+
+    /** One pass that is stopped on the way. */
+    private suspend fun interruptAfter(bytes: Long) {
+        val pass = CoroutineScope(Dispatchers.Default).launch { download() }
+        withTimeout(10_000) { while (transfer.written < bytes) delay(1) }
+        pass.cancelAndJoin()
+        assertTrue(transfer.written < TestFirmware.SIZE)
+    }
+
+    /** Counts what was written to [target] at once, or only when it is synced. */
+    private inner class SlowlyCountingStorage(private val spare: Long, countsAtOnce: Boolean) {
+        val written = AtomicLong()
+        private val counted = AtomicLong()
+        val looks = AtomicInteger()
+        val syncs = AtomicInteger()
+
+        init {
+            target.onWrite = {
+                written.addAndGet(DownloadEngine.BUFFER_BYTES.toLong())
+                if (countsAtOnce) counted.set(written.get())
+            }
+            target.onSync = {
+                syncs.incrementAndGet()
+                counted.set(written.get())
+            }
+            target.spare = {
+                looks.incrementAndGet()
+                spare - counted.get()
+            }
+        }
     }
 
     private suspend fun download(transfer: Transfer = this.transfer, engine: DownloadEngine = this.engine): Outcome =

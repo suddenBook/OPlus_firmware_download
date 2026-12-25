@@ -5,6 +5,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffold
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -32,8 +33,9 @@ import com.desmond.ofd.ui.screens.SettingsScreen
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
+/** Opens the downloads when [showDownloads] is set, and then calls [onDownloadsShown]. */
 @Composable
-fun AppRoot() {
+fun AppRoot(showDownloads: Boolean = false, onDownloadsShown: () -> Unit = {}) {
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val current = TopDestination.fromDestination(backStackEntry?.destination)
@@ -68,6 +70,12 @@ fun AppRoot() {
             composable<HomeRoute> { HomeScreen() }
             composable<DownloadsRoute> { DownloadsScreen() }
             composable<InfoRoute> { SettingsScreen() }
+        }
+        // Not before the NavHost, which gives the controller its destinations.
+        LaunchedEffect(showDownloads) {
+            if (!showDownloads) return@LaunchedEffect
+            navigateToDestination(navController, TopDestination.Downloads)
+            onDownloadsShown()
         }
     }
 }

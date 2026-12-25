@@ -1,5 +1,7 @@
 package com.desmond.ofd.download
 
+import kotlinx.serialization.Serializable
+
 /**
  * Divides a file among parallel connections and notes which bytes are on disk.
  *
@@ -8,7 +10,11 @@ package com.desmond.ofd.download
  * second half of the one with the most bytes missing. This way a single slow connection cannot hold
  * up a file whose other parts were finished long ago.
  */
-internal class SegmentTable(val totalSize: Long, count: Int) {
+internal class SegmentTable private constructor(val totalSize: Long, private val segments: MutableList<Segment>) {
+
+    /** A range of the file, of which the first [written] bytes are in place. */
+    @Serializable
+    data class Part(val start: Long, val end: Long, val written: Long)
 
     /** A range of the file. Only the worker that claimed it writes to it. */
     class Segment internal constructor(val start: Long, end: Long, internal var takenFrom: Segment? = null) {
@@ -26,13 +32,22 @@ internal class SegmentTable(val totalSize: Long, count: Int) {
         val missing get() = end - start + 1 - written
     }
 
-    private val segments = (0 until count).mapTo(mutableListOf()) { i ->
-        val size = totalSize / count
-        Segment(start = i * size, end = if (i == count - 1) totalSize - 1 else (i + 1) * size - 1)
-    }
+    constructor(totalSize: Long, count: Int) : this(
+        totalSize,
+        (0 until count).mapTo(mutableListOf()) { i ->
+            val size = totalSize / count
+            Segment(start = i * size, end = if (i == count - 1) totalSize - 1 else (i + 1) * size - 1)
+        },
+    )
+
+    /** Goes on from what another table has returned as its [parts]. */
+    constructor(parts: List<Part>) : this(
+        parts.last().end + 1,
+        parts.mapTo(mutableListOf()) { part -> Segment(part.start, part.end).apply { written = part.written } },
+    )
 
     /** Bytes on disk, over all segments. */
-    @Volatile var written = 0L
+    @Volatile var written = segments.sumOf { it.written }
         private set
     val isComplete get() = written == totalSize
 
@@ -69,6 +84,10 @@ internal class SegmentTable(val totalSize: Long, count: Int) {
             segments.forEach { if (it.takenFrom === part) it.takenFrom = origin }
         }
     }
+
+    /** What there is at this moment, without a gap from the start to the end of the file. */
+    @Synchronized
+    fun parts(): List<Part> = segments.map { Part(it.start, it.end, it.written) }
 
     /** Notes that [count] more bytes of [segment] are on disk. Returns how many there are now in the whole file. */
     @Synchronized

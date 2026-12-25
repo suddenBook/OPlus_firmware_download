@@ -115,7 +115,7 @@ class DownloadEngineIntegrationTest {
         ShadowFileSystem.freeBytes = 5L shl 20
         val target = temporary.newFile().apply { writeText("existing content") }
         val failure = (download(target, "https://example.org/file.zip") as Outcome.Failed).failure
-        assertEquals(DownloadFailure.NoSpace(needed = TestFirmware.SIZE, free = 5L shl 20), failure)
+        assertEquals(DownloadFailure.NoSpace(needed = TestFirmware.SIZE + (500L shl 20), free = 5L shl 20), failure)
         assertEquals("existing content", target.readText())
     }
 

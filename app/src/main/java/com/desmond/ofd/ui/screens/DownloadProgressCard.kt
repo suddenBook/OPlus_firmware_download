@@ -1,6 +1,7 @@
 package com.desmond.ofd.ui.screens
 
 import android.content.ClipData
+import android.os.Build
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -34,7 +35,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.desmond.ofd.BuildConfig
 import com.desmond.ofd.R
+import com.desmond.ofd.diag.hostOf
 import com.desmond.ofd.diag.redactSafUri
 import com.desmond.ofd.diag.render
 import com.desmond.ofd.download.DownloadFailure
@@ -116,7 +119,8 @@ private fun StatusTitle(state: DownloadState) {
                     is DownloadState.Paused -> when (state.reason) {
                         PauseReason.NO_NETWORK -> R.string.download_waiting_for_network
                         PauseReason.MOBILE_DATA_ONLY -> R.string.download_waiting_for_unmetered
-                        PauseReason.TIME_LIMIT, PauseReason.NO_DATA -> R.string.download_paused
+                        PauseReason.TIME_LIMIT, PauseReason.NO_DATA, PauseReason.NO_SPACE, PauseReason.APP_CLOSED ->
+                            R.string.download_paused
                     }
                     is DownloadState.Verifying -> R.string.verifying
                     is DownloadState.Completed -> when (state.check) {
@@ -167,6 +171,8 @@ private fun PausedContent(state: DownloadState.Paused, onContinue: () -> Unit, o
                 PauseReason.MOBILE_DATA_ONLY -> R.string.download_paused_mobile_data
                 PauseReason.TIME_LIMIT -> R.string.download_paused_time_limit
                 PauseReason.NO_DATA -> R.string.download_paused_no_data
+                PauseReason.NO_SPACE -> R.string.download_paused_no_space
+                PauseReason.APP_CLOSED -> R.string.download_paused_app_closed
             },
         ),
     )
@@ -325,6 +331,7 @@ private fun failureText(failure: DownloadFailure): String = when (failure) {
             StorageTrouble.FULL -> R.string.download_error_storage_full
             StorageTrouble.FILE_TOO_LARGE -> R.string.download_error_file_too_large
             StorageTrouble.NO_ACCESS -> R.string.save_location_permission_failed
+            StorageTrouble.GONE -> R.string.download_error_file_gone
             StorageTrouble.OTHER -> R.string.download_error_storage
         },
     )
@@ -342,20 +349,22 @@ private fun linkProblemText(problem: LinkProblem): String = when (problem) {
         else -> stringResource(R.string.download_error_source_unreachable)
     }
     is LinkProblem.AntiLeech -> stringResource(R.string.backend_error_antileech_rejected, problem.code)
-    LinkProblem.PackageGone -> stringResource(R.string.download_error_package_gone)
+    LinkProblem.PackageGone -> stringResource(R.string.backend_error_package_gone)
     is LinkProblem.GateError -> stringResource(R.string.download_error_gate, problem.code)
     is LinkProblem.WrongSize, LinkProblem.ChecksumMismatch -> stringResource(R.string.download_error_wrong_file)
-    is LinkProblem.Malformed -> stringResource(R.string.download_error_bad_link)
+    is LinkProblem.Malformed -> stringResource(R.string.backend_error_bad_link)
 }
 
 /**
- * The report the user copies and sends on. Falls back to a bare form only when a download was
- * somehow started without a check behind it. That form too omits the raw SAF URI, which carries
+ * The report the user copies and sends on. Falls back to a bare form when no check is known, because
+ * the download began in an earlier run of the app. That form too omits the raw SAF URI, which carries
  * the user's folder names.
  */
 private fun DownloadState.Failed.errorReport(): String =
     params.diagnostics?.render(failure.detail) ?: """
-        OPlus Firmware download failure
+        OPlus Firmware ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) — download failure
+        Phone: ${Build.MODEL}, Android ${Build.VERSION.RELEASE}
+        Source: ${hostOf(params.sourceUrl)}
         File: ${params.displayName}
         Target: ${redactSafUri(params.targetUri.toString())}
         Expected size: ${params.expectedSize}

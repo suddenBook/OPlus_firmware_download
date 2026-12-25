@@ -142,14 +142,27 @@ internal class FastTime {
 internal class FileTarget(val file: File) : DownloadTarget {
     /** Runs before every call that reaches the document. */
     @Volatile var onTouch: () -> Unit = {}
+    @Volatile var volume: Long? = 1L
+    @Volatile var reserve = 0L
     @Volatile var room: Long? = null
-    @Volatile var isFull = false
+    @Volatile var spare: () -> Long? = { null }
+    @Volatile var canResize = true
+    /** The storage takes the room for the whole file as soon as it knows the size. */
+    @Volatile var allocates = false
+    @Volatile var onResize: (size: Long) -> Unit = {}
     @Volatile var onWrite: (position: Long) -> Unit = {}
     @Volatile var onSync: () -> Unit = {}
     @Volatile var onSecure: () -> Unit = {}
+    @Volatile var onClose: () -> Unit = {}
     @Volatile var onRead: (InputStream) -> InputStream = { it }
     @Volatile var onExists: () -> Unit = {}
     @Volatile var deletable = true
+    /** False for a provider that cannot tell whether data has reached the storage. */
+    @Volatile var canSync = true
+    /** The app has lost its access. */
+    @Volatile var isOutOfReach = false
+    /** The drive is plugged in. */
+    @Volatile var isMounted = true
     val writes = AtomicInteger()
 
     override fun secure() {
@@ -165,13 +178,19 @@ internal class FileTarget(val file: File) : DownloadTarget {
     override fun openForWriting(): TargetWriter = object : TargetWriter {
         init {
             onTouch()
+            if (isOutOfReach || !isMounted) throw failure(StorageTrouble.GONE)
         }
 
-        private val output = java.io.RandomAccessFile(file, "rw").channel
+        private val content = java.io.RandomAccessFile(file, "rw")
+        private val output = content.channel
+        override val volume get() = this@FileTarget.volume
+        override val reserve get() = this@FileTarget.reserve
         override fun room(wanted: Long) = room
-        override fun isStorageFull() = isFull
-        override fun truncate() {
-            output.truncate(0)
+        override fun spare() = this@FileTarget.spare()
+        override fun resize(size: Long): Boolean {
+            onResize(size)
+            if (canResize) content.setLength(size)
+            return allocates
         }
 
         override fun write(bytes: ByteArray, count: Int, position: Long) {
@@ -181,8 +200,14 @@ internal class FileTarget(val file: File) : DownloadTarget {
             while (source.hasRemaining()) output.write(source, position + source.position())
         }
 
-        override fun sync() = onSync()
-        override fun close() = output.close()
+        override fun sync(): Boolean {
+            onSync()
+            return canSync
+        }
+        override fun close() {
+            onClose()
+            output.close()
+        }
     }
 
     override fun openForReading(): InputStream {
@@ -193,17 +218,27 @@ internal class FileTarget(val file: File) : DownloadTarget {
     override fun exists(): Boolean {
         onTouch()
         onExists()
-        return file.exists()
+        return isOutOfReach || !isMounted || file.exists()
     }
 
-    override fun isEmpty(): Boolean {
+    override fun isStorageThere(): Boolean {
         onTouch()
-        return file.exists() && file.length() == 0L
+        return isMounted
+    }
+
+    override fun hasRoomFor(more: Long): Boolean {
+        onTouch()
+        return (spare() ?: more) >= more
+    }
+
+    override fun size(): Long? {
+        onTouch()
+        return if (isOutOfReach || !isMounted || !file.exists()) null else file.length()
     }
 
     override fun delete(): Boolean {
         onTouch()
-        return deletable && (file.delete() || !file.exists())
+        return deletable && !isOutOfReach && isMounted && (file.delete() || !file.exists())
     }
 
     companion object {

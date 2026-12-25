@@ -23,7 +23,10 @@ data class NetworkState(
      * work without that, so it only tells how to understand it when nothing arrives.
      */
     val validated: Boolean = connected,
-)
+) {
+    /** Known to cost nothing and to work. A VPN with nothing below it does not look metered either, but leads nowhere. */
+    val isFree get() = connected && !metered && validated
+}
 
 /** Reports the state now, and every change after that. */
 internal fun networkStates(context: Context): Flow<NetworkState> = callbackFlow {

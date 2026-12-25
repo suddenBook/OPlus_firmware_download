@@ -10,7 +10,8 @@ import java.io.IOException
 
 /**
  * Notes on disk which downloads are under way. When the app is killed, nobody is left to remove a
- * note. So whatever is found at the next start belongs to a file that was never finished.
+ * note. So whatever is found at the next start belongs to a file that was never finished. If the
+ * note says how far the download had got, it can still be.
  */
 internal class DownloadRecords(file: File) {
     private val file = AtomicFile(file)
@@ -22,6 +23,26 @@ internal class DownloadRecords(file: File) {
         val fileName: String,
         /** The document holds data of the download. Before that, it is either new and empty or still the old file. */
         val started: Boolean,
+        /** Null as long as a later run of the app could not go on with the download. */
+        val saved: Saved? = null,
+    )
+
+    /** What it takes to go on with a download. The [parts] have certainly reached the storage. */
+    @Serializable
+    data class Saved(
+        val sourceUrl: String,
+        val expectedSize: Long,
+        val expectedMd5: String?,
+        val cdnMd5: String?,
+        val etag: String?,
+        val parts: List<SegmentTable.Part>,
+        val volume: Long?,
+        /** The document has all its room, so nothing more has to be free for it. */
+        val hasRoom: Boolean,
+        /** The first copy was damaged. This is the second one. */
+        val repeated: Boolean,
+        /** It began on a metered network. */
+        val usesAnyNetwork: Boolean,
     )
 
     @Synchronized
@@ -36,6 +57,13 @@ internal class DownloadRecords(file: File) {
     /** Replaces an older record of the same download or of the same document. */
     @Synchronized
     fun put(record: Record) = write(all().filter { it.id != record.id && it.uri != record.uri } + record)
+
+    /** Takes out of a note, if there is one, what it takes to go on with the download. */
+    @Synchronized
+    fun forgetProgress(id: String) {
+        val all = all()
+        if (all.any { it.id == id && it.saved != null }) write(all.map { if (it.id == id) it.copy(saved = null) else it })
+    }
 
     @Synchronized
     fun remove(id: String) {

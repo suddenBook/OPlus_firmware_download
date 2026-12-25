@@ -72,6 +72,12 @@ enum class PauseReason {
 
     /** The source has sent nothing for a long time. Only the user can continue it. */
     NO_DATA,
+
+    /** Other apps have taken the room that the rest needs. Only the user can make some, and continue it. */
+    NO_SPACE,
+
+    /** It was under way when the app was closed or killed. In the next run of the app only the user can continue it. */
+    APP_CLOSED,
 }
 
 /** What is known about the content of a complete file. */
@@ -92,6 +98,9 @@ val DownloadState.isWorking: Boolean get() = this is DownloadState.Active || thi
 val DownloadState.isRunning: Boolean
     get() = isWorking ||
         this is DownloadState.Paused && (reason == PauseReason.NO_NETWORK || reason == PauseReason.MOBILE_DATA_ONLY)
+
+/** The download can still go on, by itself or because the user wants it to. */
+val DownloadState.isUnfinished: Boolean get() = isWorking || this is DownloadState.Paused
 
 /** Nothing will happen, or something may go wrong, until the user has looked at the card. */
 val DownloadState.needsUser: Boolean

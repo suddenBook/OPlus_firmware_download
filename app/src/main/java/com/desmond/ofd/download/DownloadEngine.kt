@@ -51,10 +51,20 @@ internal class Transfer(
     val replacesCopy: Boolean = false,
     /** Called once, right before the old content of the document is removed. */
     val onStart: () -> Unit = {},
+    /** Called whenever there is more in [stored]. */
+    val onStored: () -> Unit = {},
 ) {
     /** The document holds data of this download. What it held before is gone. */
     @Volatile var started = replacesCopy
+    /** The storage on which room for the file was found, see [TargetWriter.volume]. Null before that. */
+    @Volatile var volume: Long? = null
+    /** The document takes up all its room already, so its data takes nothing more from the storage. */
+    @Volatile var hasRoom = replacesCopy
     @Volatile var segments: SegmentTable? = null
+    /** What not even a sudden end of the app or of the phone can take away. */
+    @Volatile var stored: List<SegmentTable.Part>? = null
+    /** The size of the document after the last pass. If it has another one later, it is not the same file any more. */
+    @Volatile var sizeLeft: Long? = null
     /** Parts of the file were fetched on their own, so the server can do that. */
     @Volatile var usesRanges = false
     /** Every byte has reached the storage. */
@@ -63,10 +73,13 @@ internal class Transfer(
     @Volatile var isUnwanted = false
     /** What the storage has reported. That is final, because it may also have lost data that it had accepted before. */
     @Volatile var storageFailure: DownloadFailure? = null
+    val isStorageFull get() = (storageFailure as? DownloadFailure.Storage)?.trouble == StorageTrouble.FULL
     /** The checksum the CDN names for the file. */
     @Volatile var cdnMd5: String? = null
     @Volatile var etag: String? = null
     val written: Long get() = segments?.written ?: 0L
+    /** What the file will still take from the storage. */
+    val claim: Long get() = if (hasRoom || isUnwanted) 0L else (segments?.totalSize ?: 0L) - written
 }
 
 data class DownloadProgress(
@@ -83,7 +96,7 @@ data class DownloadProgress(
  * One call of [download] is one pass over the ranges that are still missing:
  *
  *  1. Get a link from the source and verify it with a one-byte request.
- *  2. Check the free space while the document is still untouched.
+ *  2. Check the free space while the document is still untouched. Later on, stop before the storage is full.
  *  3. Let up to [MAX_CONNECTIONS] workers fetch the segments. They share one file descriptor and
  *     use positional writes, because some providers behave poorly when the same document is opened
  *     for writing many times.
@@ -110,12 +123,14 @@ internal class DownloadEngine(
         transfer: Transfer,
         expectedSize: Long,
         expectedMd5: String?,
+        /** What other downloads will still take from the storage with this [TargetWriter.volume]. */
+        neededByOthers: (volume: Long) -> Long = { 0 },
         /** How long to wait for a new byte. Asked again and again, because it may depend on the network. */
         giveUpAfterMs: () -> Long = { GIVE_UP_AFTER_MS },
         onProgress: (DownloadProgress) -> Unit,
     ): Outcome = try {
         coroutineScope {
-            val pass = Pass(sourceUrl, target, transfer, expectedSize, expectedMd5)
+            val pass = Pass(sourceUrl, target, transfer, expectedSize, expectedMd5, neededByOthers)
             val watch = launch(Dispatchers.Default) { pass.watch(giveUpAfterMs, onProgress) }
             pass.run()
             watch.cancel()
@@ -159,6 +174,7 @@ internal class DownloadEngine(
         private val transfer: Transfer,
         private val expectedSize: Long,
         private val expectedMd5: String?,
+        private val neededByOthers: (volume: Long) -> Long,
     ) {
         private val urls = UrlHolder(sourceUrl, ::waitForSource, nowMs, ::verify)
         private val calls: MutableSet<Call> = ConcurrentHashMap.newKeySet()
@@ -175,6 +191,11 @@ internal class DownloadEngine(
         /** When the server began to answer with another tag, and how much was on disk then. Guarded by [transfer]. */
         private var otherTagSince = 0L
         private var otherTagAt = NOT_REFUSED
+        /** How much may be written before the next look at the storage. Guarded by this pass, as the next two. */
+        private var allowance = 0L
+        /** Written since the last sync, so the storage may not have counted it yet. */
+        private var unsynced = 0L
+        private var storedAt = nowMs()
 
         suspend fun run() {
             urls.refresh(seenGeneration = 0)
@@ -184,18 +205,50 @@ internal class DownloadEngine(
             transfer.segments = table
             transfer.usesRanges = ranged
             withContext(workerDispatcher) {
-                target.openForWriting().use { file ->
-                    if (!transfer.started) requireRoom(file, table.totalSize)
-                    try {
-                        fetchAll(table, file, ranged)
-                    } catch (e: CancellationException) {
-                        // Some phones accept data they have no room for, and admit it only here, and only once.
-                        if (transfer.started && !transfer.isUnwanted) whileWriting { file.sync() }
-                        throw e
+                if (transfer.started) requireSameDocument()
+                try {
+                    target.openForWriting().use { file ->
+                        if (!transfer.started) requireRoom(file, table.totalSize)
+                        try {
+                            fetchAll(table, file, ranged)
+                            store(table, file)
+                        } catch (e: CancellationException) {
+                            // Some phones accept data they have no room for, and admit it only here, and only once.
+                            if (transfer.started && !transfer.isUnwanted) store(table, file)
+                            throw e
+                        } finally {
+                            if (transfer.isStorageFull) giveBackRoom(file)
+                        }
+                        transfer.complete = true
                     }
-                    whileWriting { file.sync() }
-                    transfer.complete = true
+                } finally {
+                    if (transfer.started) transfer.sizeLeft = target.size()
                 }
+            }
+        }
+
+        /**
+         * Nobody has the document open during a pause. If it was deleted in that time, Android's own provider creates it
+         * anew when it is opened for writing. Then everything that was fetched before would be missing in it.
+         */
+        private fun requireSameDocument() {
+            val size = target.size()
+            if (size != null && size == transfer.sizeLeft) return
+            throw DownloadFailedException(DownloadFailure.Storage(StorageTrouble.GONE, "size $size, was ${transfer.sizeLeft}"))
+        }
+
+        /** Waits until the data has reached the storage, and notes what can no longer be lost. */
+        @Synchronized
+        private fun store(table: SegmentTable, file: TargetWriter) = whileWriting {
+            // Other connections may be writing at this moment, and nobody knows whether that gets there as well.
+            val parts = table.parts()
+            val isCertain = file.sync()
+            unsynced = 0
+            storedAt = nowMs()
+            // The storage reports a loss only once. Whoever asks after that is told that all is well.
+            if (isCertain && transfer.storageFailure == null) {
+                transfer.stored = parts
+                transfer.onStored()
             }
         }
 
@@ -228,9 +281,50 @@ internal class DownloadEngine(
             }
         }
 
-        private fun requireRoom(file: TargetWriter, size: Long) {
-            val room = file.room(size) ?: return
-            if (room < size) throw DownloadFailedException(DownloadFailure.NoSpace(needed = size, free = room))
+        /** One download at a time, because the next one has to know what this one is going to take. */
+        private fun requireRoom(file: TargetWriter, size: Long) = synchronized(this@DownloadEngine) {
+            val volume = file.volume
+            val wanted = size + (volume?.let(neededByOthers) ?: 0L)
+            val needed = wanted + file.reserve
+            val room = file.room(wanted)
+            if (room != null && room < needed) throw DownloadFailedException(DownloadFailure.NoSpace(needed, free = room))
+            transfer.volume = volume
+        }
+
+        /**
+         * Every piece passes here before it is written, so that all connections together cannot overrun the last look at
+         * the storage. Ends the download while there is still something left for others.
+         */
+        @Synchronized
+        private fun admit(count: Int, table: SegmentTable, file: TargetWriter) {
+            allowance -= count
+            // The app can be killed at any time. Then the next run of it goes on from what was stored last.
+            val isDue = nowMs() - storedAt >= STORE_EVERY_MS
+            if (allowance < 0 || isDue) {
+                // Android keeps data in memory for up to half a minute, and counts it only when it reaches the storage.
+                // Another download there cannot know of it, and a slow drive needs long for it, so it must not be too much.
+                if (isDue || unsynced > MOST_UNSYNCED_BYTES || spare(file) < unsynced + count) store(table, file)
+                allowance = minOf(spare(file) - unsynced - count, LOOK_EVERY_BYTES)
+                if (allowance < 0) {
+                    throw DownloadFailedException(DownloadFailure.Storage(StorageTrouble.FULL, "only the reserve is left"))
+                }
+            }
+            unsynced += count
+        }
+
+        /** How much the storage can still take, or more than anybody needs where that does not matter. */
+        private fun spare(file: TargetWriter): Long = file.spare().takeUnless { transfer.hasRoom } ?: Long.MAX_VALUE
+
+        /**
+         * Android's own provider needs some room at the moment the document is closed. If other apps have taken all there
+         * was, it would crash and take this app with it. The document is of no use any more in any case.
+         */
+        private fun giveBackRoom(file: TargetWriter) {
+            try {
+                if (transfer.started) file.resize(0)
+            } catch (_: DownloadFailedException) {
+                // The first failure is the one that counts.
+            }
         }
 
         private suspend fun fetchAll(table: SegmentTable, file: TargetWriter, ranged: Boolean) = coroutineScope {
@@ -271,7 +365,7 @@ internal class DownloadEngine(
                     }
                     fetch(url, segment, ranged) { body ->
                         copy(body, segment, buffer) { count ->
-                            whileWriting { store(file, table, segment, buffer, count) }
+                            whileWriting { write(file, table, segment, buffer, count) }
                             failures = 0
                         }
                     }
@@ -358,21 +452,17 @@ internal class DownloadEngine(
             throw IOException("Another ETag")
         }
 
-        private fun store(
+        private fun write(
             file: TargetWriter,
             table: SegmentTable,
             segment: SegmentTable.Segment,
             buffer: ByteArray,
             count: Int,
         ) {
-            start(file)
+            start(file, table.totalSize)
+            admit(count, table, file)
             file.write(buffer, count, segment.position)
-            val written = table.advance(segment, count)
-            // Data that does not fit may be accepted all the same, so this looks for itself now and then.
-            val isTimeToLook = written / LOOK_EVERY_BYTES != (written - count) / LOOK_EVERY_BYTES
-            if (isTimeToLook && !transfer.replacesCopy && file.isStorageFull()) {
-                throw DownloadFailedException(DownloadFailure.Storage(StorageTrouble.FULL, "no free space left"))
-            }
+            table.advance(segment, count)
         }
 
         /** Nobody hears the exception of a pass that is being stopped, so [transfer] remembers a failure as well. */
@@ -381,7 +471,8 @@ internal class DownloadEngine(
             try {
                 block()
             } catch (e: DownloadFailedException) {
-                transfer.storageFailure = e.failure
+                // The first one is the cause of all others.
+                if (transfer.storageFailure == null) transfer.storageFailure = e.failure
                 throw e
             } finally {
                 writing.decrementAndGet()
@@ -422,13 +513,15 @@ internal class DownloadEngine(
             }
         }
 
-        /** Removes the old content, but not before there is something to take its place. */
-        private fun start(file: TargetWriter) {
+        /** Gives up the old content, but not before there is something to take its place. */
+        private fun start(file: TargetWriter, size: Long) {
             if (transfer.started) return
             synchronized(transfer) {
                 if (transfer.started) return
+                // If the storage has refused, nobody has to ask it again, because that can take long.
+                transfer.storageFailure?.let { throw DownloadFailedException(it) }
                 transfer.onStart()
-                file.truncate()
+                whileWriting { transfer.hasRoom = file.resize(size) }
                 transfer.started = true
             }
         }
@@ -510,7 +603,9 @@ internal class DownloadEngine(
         private const val NOT_REFUSED = -1L
         private const val MAX_RESTARTS = 2
         private val NO_RANGES = DownloadFailure.Unexpected("no ranges, and every connection broke before the end")
-        private const val LOOK_EVERY_BYTES = 64L shl 20
+        private const val LOOK_EVERY_BYTES = 16L shl 20
+        private const val MOST_UNSYNCED_BYTES = 128L shl 20
+        private const val STORE_EVERY_MS = 30_000L
 
         /** An engine with threads and connections of its own, so that it cannot starve the rest of the app. */
         fun create(base: OkHttpClient = OkHttpClient()): DownloadEngine {

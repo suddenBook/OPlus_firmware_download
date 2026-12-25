@@ -1,7 +1,9 @@
 package com.desmond.ofd.ui.screens
 
+import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -21,6 +23,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import com.desmond.ofd.BuildConfig
 import com.desmond.ofd.R
 import com.desmond.ofd.download.DownloadCoordinator.DownloadJob
 import com.desmond.ofd.download.DownloadFailure
@@ -32,6 +35,8 @@ import com.desmond.ofd.download.StorageTrouble
 import com.desmond.ofd.firmware.LinkProblem
 import com.desmond.ofd.http.RequestTrouble
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -86,6 +91,37 @@ class DownloadProgressCardTest {
         press(R.string.cancel)
         press(R.string.download_delete_file)
         assertEquals(listOf("cancel"), pressed)
+    }
+
+    @Test fun after_the_app_was_closed_the_card_offers_to_continue_and_to_cancel() {
+        show(DownloadState.Paused(PARAMS, 1L shl 30, 4L shl 30, PauseReason.APP_CLOSED))
+        compose.onNodeWithText(text(R.string.download_paused)).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.download_paused_app_closed)).assertIsDisplayed()
+        compose.onNodeWithText("1.00 GiB / 4.00 GiB").assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.cancel)).assertIsDisplayed()
+        press(R.string.download_continue)
+        assertEquals(listOf("continue"), pressed)
+    }
+
+    @Test fun when_others_have_filled_the_storage_the_card_says_what_to_do() {
+        show(DownloadState.Paused(PARAMS, 1L shl 30, 4L shl 30, PauseReason.NO_SPACE))
+        compose.onNodeWithText(text(R.string.download_paused)).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.download_paused_no_space)).assertIsDisplayed()
+        press(R.string.download_continue)
+        assertEquals(listOf("continue"), pressed)
+    }
+
+    @Test fun without_a_check_the_report_still_names_the_app_the_phone_and_the_source() {
+        val params = PARAMS.copy(sourceUrl = "https://gate.test/downloadCheck?id=private")
+        show(DownloadState.Failed(params, DownloadFailure.Unexpected(DETAIL)))
+        press(R.string.copy_error_details)
+        compose.waitForIdle()
+        val clip = context.getSystemService(ClipboardManager::class.java).primaryClip!!
+        val report = clip.getItemAt(0).text.toString()
+        for (part in listOf(BuildConfig.VERSION_NAME, Build.MODEL, "gate.test", "firmware.zip", DETAIL)) {
+            assertTrue("$part in $report", part in report)
+        }
+        assertFalse(report, "private" in report)
     }
 
     @Test fun cancelling_asks_first_and_names_what_would_be_lost() {
@@ -294,14 +330,15 @@ class DownloadProgressCardTest {
             DownloadFailure.NoSpace(needed = 9L shl 30, free = 0) to text(R.string.download_error_no_space, "9.00 GiB", "0 B"),
             DownloadFailure.Storage(StorageTrouble.FILE_TOO_LARGE, DETAIL) to text(R.string.download_error_file_too_large),
             DownloadFailure.Storage(StorageTrouble.NO_ACCESS, DETAIL) to text(R.string.save_location_permission_failed),
+            DownloadFailure.Storage(StorageTrouble.GONE, DETAIL) to text(R.string.download_error_file_gone),
             DownloadFailure.Storage(StorageTrouble.OTHER, DETAIL) to text(R.string.download_error_storage),
             DownloadFailure.BadLink(LinkProblem.Request(RequestTrouble.Http(403))) to text(R.string.download_error_http, 403),
             DownloadFailure.BadLink(LinkProblem.AntiLeech("2306")) to text(R.string.backend_error_antileech_rejected, "2306"),
-            DownloadFailure.BadLink(LinkProblem.PackageGone) to text(R.string.download_error_package_gone),
+            DownloadFailure.BadLink(LinkProblem.PackageGone) to text(R.string.backend_error_package_gone),
             DownloadFailure.BadLink(LinkProblem.GateError("401")) to text(R.string.download_error_gate, "401"),
             DownloadFailure.BadLink(LinkProblem.WrongSize(1, 2)) to text(R.string.download_error_wrong_file),
             DownloadFailure.BadLink(LinkProblem.ChecksumMismatch) to text(R.string.download_error_wrong_file),
-            DownloadFailure.BadLink(LinkProblem.Malformed(DETAIL)) to text(R.string.download_error_bad_link),
+            DownloadFailure.BadLink(LinkProblem.Malformed(DETAIL)) to text(R.string.backend_error_bad_link),
             DownloadFailure.NoData(DETAIL) to text(R.string.download_error_no_data),
             DownloadFailure.WrongChecksum("a", "b") to text(R.string.download_error_wrong_checksum),
             DownloadFailure.FileReplaced to text(R.string.download_error_file_replaced),

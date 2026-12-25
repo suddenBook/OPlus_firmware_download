@@ -29,6 +29,9 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ServiceController
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowNotificationManager
 import org.robolectric.shadows.ShadowPowerManager
 import java.io.File
 import java.time.Duration
@@ -37,7 +40,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(sdk = [35], shadows = [DownloadServiceTest.Notifications::class])
 class DownloadServiceTest {
     @get:Rule val temporary = TemporaryFolder()
     private val context: Context = RuntimeEnvironment.getApplication()
@@ -70,6 +73,7 @@ class DownloadServiceTest {
     }
 
     @After fun tearDown() {
+        Notifications.onPost = {}
         held.set(false)
         coordinator.jobs.value.keys.forEach(coordinator::cancel)
         service.destroy()
@@ -169,6 +173,18 @@ class DownloadServiceTest {
         assertFalse("it stays when the service goes", shadowOf(service.get()).notificationShouldRemoved)
         assertTrue(target.file.length() > 0)
         assertEquals("it can be swiped away", 0, notification()!!.flags and Notification.FLAG_ONGOING_EVENT)
+    }
+
+    @Test fun the_last_notification_does_not_belong_to_the_service_any_more() {
+        // Android keeps what belongs to a service in the foreground, also when the user taps it.
+        val wasInForeground = mutableListOf<Boolean>()
+        Notifications.onPost = { wasInForeground += !shadowOf(service.get()).isForegroundStopped }
+        val id = start()
+        held.set(false)
+        await<DownloadState.Completed>(id)
+        assertEquals(context.getString(R.string.download_complete), text())
+        assertFalse(wasInForeground.last())
+        assertTrue("those before did", wasInForeground.first())
     }
 
     @Test fun the_result_of_an_earlier_download_is_not_news() {
@@ -316,6 +332,20 @@ class DownloadServiceTest {
     }
 
     // ---- helpers ----
+
+    /** Tells when a notification is posted. */
+    @Implements(NotificationManager::class)
+    class Notifications : ShadowNotificationManager() {
+        @Implementation
+        override fun notify(tag: String?, id: Int, notification: Notification) {
+            onPost()
+            super.notify(tag, id, notification)
+        }
+
+        companion object {
+            var onPost: () -> Unit = {}
+        }
+    }
 
     private val looper get() = shadowOf(Looper.getMainLooper())
 

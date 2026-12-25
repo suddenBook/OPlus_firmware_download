@@ -41,6 +41,35 @@ class SegmentTableTest {
         }
     }
 
+    @Test fun a_later_run_of_the_app_goes_on_from_the_parts_without_losing_or_repeating_a_byte() {
+        repeat(200) { seed ->
+            val random = Random(seed)
+            val size = random.nextLong(1, 40 * MIB)
+            var table = SegmentTable(size, count = random.nextInt(1, 9).coerceAtMost(size.toInt()))
+            val covered = mutableListOf<LongRange>()
+            while (!table.isComplete) {
+                val segments = List(random.nextInt(1, 9)) { table.claim() }.filterNotNull()
+                for (segment in segments) {
+                    val count = minOf(segment.missing, random.nextLong(1, 4 * MIB)).toInt()
+                    if (count == 0) continue
+                    covered += segment.position until segment.position + count
+                    table.advance(segment, count)
+                }
+                // Some have ended, and others were still at work.
+                segments.filter { random.nextBoolean() }.forEach(table::release)
+                val parts = table.parts()
+                val written = table.written
+                table = SegmentTable(parts)
+                assertEquals("seed $seed", size to written, table.totalSize to table.written)
+                assertEquals("seed $seed", parts, table.parts())
+            }
+            covered.sortBy { it.first }
+            assertEquals("seed $seed", 0L, covered.first().first)
+            assertEquals("seed $seed", size - 1, covered.last().last)
+            covered.zipWithNext().forEach { (a, b) -> assertEquals("seed $seed", a.last + 1, b.first) }
+        }
+    }
+
     @Test fun a_released_segment_continues_where_it_stopped() {
         val table = SegmentTable(totalSize = 100, count = 2)
         val first = table.claim()!!

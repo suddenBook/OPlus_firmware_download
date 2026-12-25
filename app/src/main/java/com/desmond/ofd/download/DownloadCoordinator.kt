@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.annotation.VisibleForTesting
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.net.toUri
+import com.desmond.ofd.firmware.FirmwareDownloadGate
 import com.desmond.ofd.firmware.md5OrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -16,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,8 +27,10 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.File
 import java.io.IOException
 import java.util.UUID
@@ -40,9 +44,11 @@ import java.util.UUID
  *    same document.
  *
  * Every download alternates between waiting and passes of the [DownloadEngine]. A pass is stopped
- * when the network is gone, when only a metered one is left for a download that began on another, or
- * when Android ends the foreground service. The next pass continues with what is still missing. A
- * complete file is then verified, which needs no network.
+ * when the network is gone, when only a metered one is left for a download that began on another,
+ * when an unmetered one takes the place of a metered one, or when Android ends the foreground
+ * service. The next pass continues with what is still missing. A complete file is then verified,
+ * which needs no network. The records say what has certainly reached the storage, so that the next
+ * run of the app can offer to go on if this one is killed.
  */
 class DownloadCoordinator internal constructor(
     /** Called when the first download needs it. */
@@ -51,7 +57,7 @@ class DownloadCoordinator internal constructor(
     private val records: DownloadRecords,
     private val targetFor: (Uri) -> DownloadTarget,
     private val startService: () -> Unit,
-    /** Called when nothing is running any more and the user has seen it. */
+    /** Called when the notification has nothing left to tell. */
     private val hideNotification: () -> Unit = {},
     /** How long to believe that a network is dead that Android has its doubts about. */
     private val doubtfulNetworkRetryMs: Long = 5 * 60_000L,
@@ -75,8 +81,14 @@ class DownloadCoordinator internal constructor(
     private val earlierRecords = scope.async { records.all() }
 
     init {
-        // Each on its own, because a provider may take long to answer.
-        scope.launch { earlierRecords.await().forEach { launch { restore(it) } } }
+        scope.launch {
+            val earlier = earlierRecords.await()
+            // Each on its own, because a provider may take long to answer.
+            earlier.map { launch { restore(it) } }.joinAll()
+            // The notification of that run may still ask the user to continue what cannot be continued. If there is
+            // anything else than old files by now, it is not from that run any more.
+            if (earlier.isNotEmpty() && _jobs.value.values.all { it.state is DownloadState.Leftover }) hideNotification()
+        }
     }
 
     private inner class Entry(val id: String, val request: DownloadParams) {
@@ -91,7 +103,10 @@ class DownloadCoordinator internal constructor(
         /** The document holds an incomplete file of an earlier download, which nobody wants to keep. */
         @Volatile var replacesLeftover = false
 
-        /** Whether mobile data may be used. A download that begins there may, any other has to ask. */
+        /** A download that began on a metered network may use any. All others have to ask. */
+        @Volatile var usesAnyNetwork = false
+
+        /** The user has allowed mobile data, because there was nothing better. It ends when there is. */
         val mobileDataAllowed = MutableStateFlow(false)
 
         /** Why the download waits for the user. */
@@ -104,17 +119,36 @@ class DownloadCoordinator internal constructor(
         @Volatile var bytesChecked: Long? = null
         @Volatile var repeated = false
 
-        fun newTransfer(replacesCopy: Boolean) =
-            Transfer(replacesCopy, onStart = { records.put(record(started = true)) })
-        fun record(started: Boolean) =
-            DownloadRecords.Record(id, params.targetUri.toString(), params.displayName, started || replacesLeftover)
+        fun newTransfer(replacesCopy: Boolean) = Transfer(
+            replacesCopy,
+            onStart = { records.put(record(started = true)) },
+            // One step, or the progress could be noted once more after a cancel has taken it back.
+            onStored = { synchronized(records) { records.put(record(started = true, saved())) } },
+        )
+        fun record(started: Boolean, saved: DownloadRecords.Saved? = null) = DownloadRecords.Record(
+            id, params.targetUri.toString(), params.displayName, started || replacesLeftover, saved,
+        )
+
+        /** What a later run of the app needs to go on, or null if it could not. */
+        private fun saved(): DownloadRecords.Saved? {
+            val parts = transfer.stored?.takeUnless { transfer.isUnwanted } ?: return null
+            // A signed link is good for minutes only. Whatever has parameters may be one, unless it is a gate, which signs
+            // a new link each time.
+            val source = params.sourceUrl
+            if (!FirmwareDownloadGate.isOplusDownloadGate(source) && source.toHttpUrlOrNull()?.query != null) return null
+            return DownloadRecords.Saved(
+                source, params.expectedSize, params.expectedMd5, transfer.cdnMd5, transfer.etag, parts,
+                transfer.volume, transfer.hasRoom, repeated, usesAnyNetwork,
+            )
+        }
 
         /** Looks at the network, and returns what it lacks for this download. */
         fun obstacleOn(network: NetworkState): PauseReason? {
             connection = network
+            if (network.isFree) mobileDataAllowed.value = false
             return when {
                 !network.connected -> PauseReason.NO_NETWORK
-                network.metered && !mobileDataAllowed.value -> PauseReason.MOBILE_DATA_ONLY
+                network.metered && !usesAnyNetwork && !mobileDataAllowed.value -> PauseReason.MOBILE_DATA_ONLY
                 else -> null
             }
         }
@@ -168,10 +202,14 @@ class DownloadCoordinator internal constructor(
             discardUnused(params.targetUri)
             throw e
         }
+        begin(entry)
+        return entry.id
+    }
+
+    private fun begin(entry: Entry) {
         entry.work = scope.async { run(entry) }
         // Cleans up in a coroutine of its own, because a cancelled one may never get to run at all.
         scope.launch { finish(entry) }
-        return entry.id
     }
 
     /** Removes a document that was created for a download that never started. Any content it has is not ours. */
@@ -188,6 +226,8 @@ class DownloadCoordinator internal constructor(
         remove(id)
         entry.transfer.isUnwanted = true
         entry.work.cancel()
+        // A slow storage can hold up the end for long. If the app is killed before that, nobody wants to go on.
+        scope.launch { records.forgetProgress(id) }
     }
 
     /** Continues a paused download. If it was paused for its costs, this allows them. */
@@ -212,7 +252,7 @@ class DownloadCoordinator internal constructor(
     @Synchronized
     fun pauseAll() {
         entries.values.forEach {
-            it.stopped.value = PauseReason.TIME_LIMIT
+            it.stopped.compareAndSet(null, PauseReason.TIME_LIMIT)
             publish(it)
         }
     }
@@ -238,26 +278,40 @@ class DownloadCoordinator internal constructor(
     }
 
     private suspend fun run(entry: Entry): DownloadState {
-        earlierRecords.join()
-        entry.replacesLeftover = records.all().any { it.started && it.uri == entry.request.targetUri.toString() }
-        entry.target.secure()
-        entry.target.name()?.let { entry.params = entry.request.copy(displayName = it) }
-        records.put(entry.record(started = false))
-        entry.mobileDataAllowed.value = network.first().let { it.connected && it.metered }
+        if (!entry.transfer.started) prepare(entry)
         while (true) {
             val end = if (entry.transfer.complete) verify(entry) else transfer(entry)
             if (end != null) return end
         }
     }
 
+    private suspend fun prepare(entry: Entry) {
+        earlierRecords.join()
+        entry.replacesLeftover = records.all().any { it.started && it.uri == entry.request.targetUri.toString() }
+        entry.target.secure()
+        entry.target.name()?.let { entry.params = entry.request.copy(displayName = it) }
+        records.put(entry.record(started = false))
+        entry.usesAnyNetwork = network.first().let { it.connected && it.metered }
+    }
+
     /** One pass of the engine, as soon as it may run. Returns the final state if there is nothing left to do or to try. */
     private suspend fun transfer(entry: Entry): DownloadState? {
         awaitNetwork(entry)
+        // While the download was waiting, others may have taken the room. To go on would end with the loss of everything.
+        val claim = entry.transfer.claim
+        if (entry.transfer.started && claim > 0 && !entry.target.hasRoomFor(claim)) {
+            entry.stopped.value = PauseReason.NO_SPACE
+            publish(entry)
+            return null
+        }
+        // Connections stay on the network on which they were opened, and Android keeps a metered one alive for a while.
+        var isMetered = entry.connection.metered
         val blocked = combine(network, entry.mobileDataAllowed, entry.stopped) { state, _, stopped ->
+            isMetered = isMetered || state.metered
             // The card follows right away, because a slow storage may hold up the end of the pass.
             entry.obstacle = entry.obstacleOn(state)
             publish(entry)
-            stopped != null || entry.obstacle != null
+            stopped != null || entry.obstacle != null || isMetered && state.isFree
         }
         val before = entry.transfer.written
         // The network the engine has been patient with. By the time the pass is over, there may be a better one.
@@ -269,6 +323,7 @@ class DownloadCoordinator internal constructor(
                 transfer = entry.transfer,
                 expectedSize = entry.params.expectedSize,
                 expectedMd5 = entry.md5,
+                neededByOthers = { volume -> neededByOthers(entry, volume) },
                 giveUpAfterMs = {
                     tried = entry.connection
                     // A login page never delivers anything. A network that did deserves the full patience.
@@ -281,6 +336,8 @@ class DownloadCoordinator internal constructor(
                 },
             )
         }
+        // Idle connections belong to the network that was there before.
+        if (outcome == null) engine.closeIdleConnections()
         // Also when the pass was only interrupted. No other one could fill gaps that nobody knows.
         entry.transfer.storageFailure?.let { return DownloadState.Failed(entry.params, it) }
         when (outcome) {
@@ -300,6 +357,11 @@ class DownloadCoordinator internal constructor(
         }
         return null
     }
+
+    /** What all unfinished downloads but this one will still take from the storage with this [volume]. */
+    @Synchronized
+    private fun neededByOthers(entry: Entry, volume: Long): Long =
+        entries.values.filter { it !== entry && it.transfer.volume == volume }.sumOf { it.transfer.claim }
 
     /** Compares the complete file with its checksum. Returns null when it has to be downloaded again, or was stopped. */
     private suspend fun verify(entry: Entry): DownloadState? {
@@ -321,9 +383,15 @@ class DownloadCoordinator internal constructor(
                 DownloadState.Failed(entry.params, DownloadFailure.WrongChecksum(expected, checksum.md5))
             else -> {
                 entry.repeated = true
+                entry.usesAnyNetwork = false
                 entry.mobileDataAllowed.value = false
                 entry.progress = DownloadProgress(0L, entry.progress.totalBytes)
-                entry.transfer = entry.newTransfer(replacesCopy = true)
+                val first = entry.transfer
+                entry.transfer = entry.newTransfer(replacesCopy = true).apply {
+                    cdnMd5 = first.cdnMd5
+                    sizeLeft = first.sizeLeft
+                }
+                records.put(entry.record(started = true))
                 null
             }
         }
@@ -391,11 +459,17 @@ class DownloadCoordinator internal constructor(
             DownloadState.Failed(entry.params, DownloadFailure.Unexpected("${e::class.simpleName}: ${e.message}"))
         }
         val remains = end !is DownloadState.Completed && !discard(entry)
-        if (!remains) records.remove(entry.id)
+        when {
+            !remains -> records.remove(entry.id)
+            // Nobody can go on with a download that is over. What is left of it only needs a warning. But a drive that is
+            // not plugged in still has everything, so the next run of the app can go on.
+            entry.target.isStorageThere() -> records.put(entry.record(started = true))
+        }
         val idle = synchronized(this) {
             entries -= entry.id
             when {
-                end is DownloadState.Failed -> show(entry.id, end.copy(fileRemains = remains))
+                // Whoever has moved or deleted the file need not be told to delete it.
+                end is DownloadState.Failed -> show(entry.id, end.copy(fileRemains = remains && !end.failure.isLostFile))
                 end != null -> show(entry.id, end)
                 remains -> addLeftover(entry.record(started = true), deletionFailed = true)
             }
@@ -406,8 +480,12 @@ class DownloadCoordinator internal constructor(
     }
 
     /** Deletes the document, unless it still holds a file that was there before the download. */
-    private fun discard(entry: Entry): Boolean =
-        if (entry.transfer.started || entry.replacesLeftover || entry.target.isEmpty()) entry.target.delete() else true
+    private fun discard(entry: Entry): Boolean = when {
+        // The open file has shown that it is deleted. The access to a document ends with it, so nobody else could tell.
+        entry.transfer.storageFailure?.isLostFile == true -> true
+        entry.transfer.started || entry.replacesLeftover || entry.target.isEmpty() -> entry.target.delete()
+        else -> true
+    }
 
     /** Whether a card makes a statement about what is in [document]. */
     private fun DownloadState.describes(document: Uri): Boolean = when (this) {
@@ -418,20 +496,55 @@ class DownloadCoordinator internal constructor(
     }
 
     /** Looks after a file of an earlier run of the app, which was killed before it was done with it. */
-    private fun restore(record: DownloadRecords.Record) {
+    private suspend fun restore(record: DownloadRecords.Record) {
         val uri = record.uri.toUri()
         if (synchronized(this) { entries.values.any { it.request.targetUri == uri } }) return
         val target = targetFor(uri)
+        // Android mounts the phone's own storage only a moment after a restart, and a drive may be plugged in later.
+        while (record.saved != null && !target.isStorageThere()) delay(STORAGE_POLL_MS)
+        val table = record.saved?.let { SegmentTable(it.parts) }
+        val isAsItWas = table != null && target.size() == table.totalSize
         when {
             !target.exists() -> records.remove(record.id)
             // The answer may have taken so long that a new download has replaced the file, and its record.
             record !in records.all() -> Unit
+            isAsItWas -> addPaused(record, record.saved, table)
             record.started -> addLeftover(record, deletionFailed = false)
             else -> {
                 if (target.isEmpty()) target.delete()
                 records.remove(record.id)
             }
         }
+    }
+
+    /** Takes over a download of an earlier run. It waits until the user wants it to go on from where it was saved. */
+    @Synchronized
+    private fun addPaused(record: DownloadRecords.Record, saved: DownloadRecords.Saved, table: SegmentTable) {
+        val uri = record.uri.toUri()
+        if (entries.values.any { it.request.targetUri == uri }) return
+        val entry = Entry(
+            record.id, DownloadParams(saved.sourceUrl, uri, record.fileName, saved.expectedSize, saved.expectedMd5),
+        )
+        entry.stopped.value = PauseReason.APP_CLOSED
+        entry.repeated = saved.repeated
+        entry.usesAnyNetwork = saved.usesAnyNetwork
+        entry.progress = DownloadProgress(table.written, table.totalSize)
+        entry.transfer = entry.newTransfer(replacesCopy = saved.repeated).apply {
+            started = true
+            segments = table
+            stored = saved.parts
+            sizeLeft = table.totalSize
+            // Only a server without ranges gets a single one.
+            usesRanges = saved.parts.size > 1
+            complete = table.isComplete
+            volume = saved.volume
+            hasRoom = saved.hasRoom
+            cdnMd5 = saved.cdnMd5
+            etag = saved.etag
+        }
+        entries[entry.id] = entry
+        _jobs.update { it + (entry.id to DownloadJob(entry.id, entry.state())) }
+        begin(entry)
     }
 
     @Synchronized
@@ -442,7 +555,8 @@ class DownloadCoordinator internal constructor(
         _jobs.update { it + (record.id to DownloadJob(record.id, state)) }
     }
 
-    private fun publish(entry: Entry) = show(entry.id, entry.state())
+    /** One at a time for each download, or an older state could be shown in place of a newer one, and stay. */
+    private fun publish(entry: Entry) = synchronized(entry) { show(entry.id, entry.state()) }
 
     /** Changes a card, but never brings back one that the user has removed. */
     private fun show(id: String, state: DownloadState) = _jobs.update {
@@ -459,7 +573,7 @@ class DownloadCoordinator internal constructor(
 
     private fun remove(id: String) {
         _jobs.update { it - id }
-        if (_jobs.value.values.none { it.state.isRunning }) hideNotification()
+        if (_jobs.value.values.none { it.state.isUnfinished && !it.isOldNews }) hideNotification()
     }
 
     private fun sameFirmware(a: DownloadParams, b: DownloadParams): Boolean {
@@ -476,6 +590,7 @@ class DownloadCoordinator internal constructor(
 
         /** Android already has its doubts, so silence need not last long to confirm them. */
         private const val DOUBTFUL_NETWORK_LIMIT_MS = 60_000L
+        private const val STORAGE_POLL_MS = 2_000L
 
         @Volatile private var instance: DownloadCoordinator? = null
 
