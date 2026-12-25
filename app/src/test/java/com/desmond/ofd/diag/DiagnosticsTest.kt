@@ -76,6 +76,15 @@ class DiagnosticsTest {
         assertRedacted(report, hostOfConfiguredMirror())
     }
 
+    @Test fun the_phones_own_address_never_appears_in_a_report() {
+        val timeout = "SocketTimeoutException: failed to connect to component-ota-eu.allawnos.com/203.0.113.7 (port 443) " +
+            "from /2001:db8:85a3::8a2e:370:7334 (port 41234) after 15000ms"
+        val report = downloadDiagnostics().render(timeout)
+
+        assertTrue(report, !report.contains("2001:db8:85a3::8a2e:370:7334"))
+        assertTrue(report, report.contains("component-ota-eu.allawnos.com/203.0.113.7 (port 443) after 15000ms"))
+    }
+
     @Test fun a_jwt_is_stripped_even_though_reports_should_never_contain_one() {
         // Defence in depth: the payload of a download token carries the authorized email.
         val jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhQGIuY29tIn0.c2ln"

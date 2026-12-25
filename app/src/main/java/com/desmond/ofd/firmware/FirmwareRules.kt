@@ -9,15 +9,16 @@ import java.util.Locale
 // smaller packages; the anti-leech `userId` fix now makes short rejection bodies rare anyway.
 internal const val MIN_FULL_FIRMWARE_BYTES = 100L shl 20 // 100 MiB
 
-internal fun validateFirmwareSize(resolvedSize: Long, expectedSize: Long): String? {
-    if (resolvedSize in 0 until MIN_FULL_FIRMWARE_BYTES) {
-        return "Suspiciously small full-package response: $resolvedSize bytes"
-    }
-    if (resolvedSize > 0 && expectedSize > 0 && resolvedSize != expectedSize) {
-        return "Size mismatch: server=$resolvedSize bytes, expected=$expectedSize bytes"
-    }
-    return null
+/** Null when [resolvedSize] can be the full package. A negative size on either side means unknown. */
+internal fun firmwareSizeProblem(resolvedSize: Long, expectedSize: Long): LinkProblem.WrongSize? {
+    val expected = expectedSize.takeIf { it > 0 }
+    val tooSmall = resolvedSize in 0 until MIN_FULL_FIRMWARE_BYTES
+    val differs = resolvedSize > 0 && expected != null && resolvedSize != expected
+    return if (tooSmall || differs) LinkProblem.WrongSize(resolvedSize, expected) else null
 }
+
+internal fun validateFirmwareSize(resolvedSize: Long, expectedSize: Long): String? =
+    firmwareSizeProblem(resolvedSize, expectedSize)?.technicalDetail()
 
 internal fun formatFirmwareBytes(bytes: Long): String = when {
     bytes < 0 -> "unknown"

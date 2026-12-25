@@ -7,6 +7,8 @@ import com.desmond.ofd.firmware.FirmwareUrlProbe
 import com.desmond.ofd.firmware.FirmwareUrlProbeResult
 import com.desmond.ofd.firmware.firmwareSourceFor
 import com.desmond.ofd.firmware.parseFirmwareUrlExpiresEpochSeconds
+import com.desmond.ofd.firmware.technicalDetail
+import com.desmond.ofd.http.withoutLocalAddress
 import kotlinx.coroutines.CancellationException
 import java.io.IOException
 
@@ -86,7 +88,7 @@ class DanielspringerSource internal constructor(
                 viaApi = true,
             )
             is FirmwareUrlProbeResult.Failure ->
-                DanielspringerLookup.Failed("download link could not be verified: ${probed.detail}")
+                DanielspringerLookup.Failed("download link could not be verified: ${probed.problem.technicalDetail()}")
         }
 
     private suspend fun scrapeFallback(
@@ -123,7 +125,7 @@ class DanielspringerSource internal constructor(
             // A scrape that failed at the transport level carries the same warning as an
             // unreachable API: stop touching this host for a while.
             if (e is IOException) breaker.noteHostTrouble()
-            DanielspringerLookup.Failed(e.message ?: apiDetail)
+            DanielspringerLookup.Failed(withoutLocalAddress(e.message ?: apiDetail))
         }
     }
 }

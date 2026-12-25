@@ -9,6 +9,7 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import okio.Source
 import okio.Timeout
@@ -66,6 +67,27 @@ class DownloadEngineIntegrationTest {
         assertEquals(404, (outcome as DownloadEngine.DownloadOutcome.HttpError).code)
         assertEquals("only the probe, no blind full GET", 1, requests.get())
         assertEquals("existing content", target.readText())
+    }
+
+    @Test fun a_link_rejected_for_good_ends_the_download_while_a_passing_error_can_be_repeated() = runBlocking {
+        for ((gateCode, expected) in listOf(
+            500 to DownloadEngine.DownloadOutcome.HttpError(500, "download gate error (responseCode: 500)"),
+            2306 to DownloadEngine.DownloadOutcome.LinkRejected("Download link: Anti-leech rejection (responseCode: 2306)"),
+            2404 to DownloadEngine.DownloadOutcome.LinkRejected("Download link: package no longer available"),
+        )) {
+            val requests = AtomicInteger()
+            val engine = engine { request ->
+                requests.incrementAndGet()
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .body("""{"errMsg":"error","responseCode":$gateCode}""".toResponseBody()).build()
+            }
+            val outcome = engine.download(
+                "gate", { "https://component-ota-cn.allawntech.com/downloadCheck?id=test" }, resolver,
+                Uri.fromFile(temporary.newFile()), SIZE, onProgress = { _, _, _ -> },
+            )
+            assertEquals(expected, outcome)
+            assertEquals("gate code $gateCode", 1, requests.get())
+        }
     }
 
     @Test fun refreshes_a_404_during_parallel_download_without_restarting_the_file() = runBlocking {

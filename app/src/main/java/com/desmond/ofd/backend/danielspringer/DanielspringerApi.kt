@@ -4,6 +4,7 @@ import com.desmond.ofd.backend.VersionResolver
 import com.desmond.ofd.device.SaleRegion
 import com.desmond.ofd.http.BROWSER_USER_AGENT
 import com.desmond.ofd.http.await
+import com.desmond.ofd.http.withoutLocalAddress
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -160,7 +161,7 @@ internal class DanielspringerApi(
             // IP-level block looks like, so it must not be read as "try the scraper instead".
             Fetched.Failed(
                 DanielspringerApiResult.Unreachable(
-                    e.message ?: e::class.simpleName ?: "could not reach the site",
+                    withoutLocalAddress(e.message ?: e::class.simpleName ?: "could not reach the site"),
                 ),
             )
         }

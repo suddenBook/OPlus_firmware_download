@@ -4,6 +4,7 @@ import com.desmond.ofd.device.SaleRegion
 import com.desmond.ofd.firmware.FirmwareUrlProbe
 import com.desmond.ofd.firmware.FirmwareUrlProbeResult
 import com.desmond.ofd.firmware.firmwareSourceFor
+import com.desmond.ofd.firmware.technicalDetail
 import com.desmond.ofd.http.BROWSER_USER_AGENT
 import com.desmond.ofd.http.await
 import kotlinx.coroutines.Dispatchers
@@ -102,7 +103,7 @@ class DanielspringerClient(
         val resolved = when (val probe = FirmwareUrlProbe(client).probe(downloadUrl, expectedMd5 = parsed.md5)) {
             is FirmwareUrlProbeResult.Success -> probe
             is FirmwareUrlProbeResult.Failure -> {
-                throw IOException("Download URL probe failed: ${probe.detail}")
+                throw IOException("Download URL probe failed: ${probe.problem.technicalDetail()}")
             }
         }
 

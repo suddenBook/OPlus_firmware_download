@@ -3,53 +3,117 @@ package com.desmond.ofd.firmware
 import com.desmond.ofd.http.FIRMWARE_ID_HEADER
 import com.desmond.ofd.http.FIRMWARE_ID_VALUE
 import com.desmond.ofd.http.FIRMWARE_USER_AGENT
+import com.desmond.ofd.http.RequestTrouble
 import com.desmond.ofd.http.await
 import com.desmond.ofd.http.parseContentRange
+import com.desmond.ofd.http.toTrouble
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.nanoseconds
+import kotlin.time.Duration.Companion.seconds
 
 internal class FirmwareUrlProbe(
     private val httpClient: OkHttpClient = defaultHttpClient(),
+    private val pause: suspend (Duration) -> Unit = { delay(it) },
+    private val nanoTime: () -> Long = System::nanoTime,
 ) {
+    /**
+     * Follows a gate link to the CDN and checks that the CDN serves the whole package. A problem
+     * that may pass is checked up to twice more, unless that would start after [RETRY_LIMIT] or
+     * [retryTransient] is false because the caller has a retry policy of its own.
+     *
+     * Safe to call on the main thread. Everything runs on [Dispatchers.IO], also closing the
+     * responses, because OkHttp first reads what is left of a body, and Android forbids that on
+     * the main thread.
+     */
     suspend fun probe(
         url: String,
         expectedSize: Long = -1L,
         tag: Any? = null,
         expectedMd5: String? = null,
-    ): FirmwareUrlProbeResult {
-        return try {
-            val resolvedUrl = when (val gate = FirmwareDownloadGate.resolve(url, httpClient, tag)) {
-                is FirmwareDownloadGateResult.Success -> gate.resolvedUrl
-                is FirmwareDownloadGateResult.Failure -> return FirmwareUrlProbeResult.Failure(
-                    detail = gate.detail,
-                    retryable = gate.retryable,
-                    httpCode = gate.httpCode,
-                    rejectionCode = gate.rejectionCode,
-                )
+        retryTransient: Boolean = true,
+    ): FirmwareUrlProbeResult = withContext(Dispatchers.IO) {
+        val startedAt = nanoTime()
+        var result = probeOnce(url, expectedSize, expectedMd5, tag)
+        if (retryTransient) {
+            for (usual in RETRY_PAUSES) {
+                val wait = (result as? FirmwareUrlProbeResult.Failure)?.problem?.waitBeforeRetry(usual) ?: break
+                // Someone is waiting for this check. Timeouts must not add up to minutes.
+                if ((nanoTime() - startedAt).nanoseconds + wait > RETRY_LIMIT) break
+                pause(wait)
+                result = probeOnce(url, expectedSize, expectedMd5, tag)
             }
-            val (result, cdnUrl) = probeCdn(resolvedUrl, expectedSize, expectedMd5, tag)
-            if (result !is FirmwareUrlProbeResult.Failure || result.httpCode != 404) return result
-            val fallback = automaticCdnFallback(cdnUrl) ?: return result
-            // Some CN full packages have left the manual bucket but still exist on the
-            // automatic CDN. Keep the exact object path and signature, and verify that response
-            // too. A second 404 ends the attempt; it must never become a successful size probe.
-            probeCdn(fallback.toString(), expectedSize, expectedMd5, tag).first
-        } catch (e: IOException) {
-            FirmwareUrlProbeResult.Failure(
-                detail = "Network probe failed: ${e.message ?: e::class.simpleName ?: "IOException"}",
-                retryable = true,
-            )
-        } catch (e: IllegalArgumentException) {
-            FirmwareUrlProbeResult.Failure(
-                detail = "Invalid download URL: ${e.message ?: "(no message)"}",
-                retryable = false,
-            )
         }
+        result
     }
+
+    /**
+     * The wait before checking again, or null when that would not help soon: the problem will not
+     * pass by itself, or the server asks for a longer wait than a check may take.
+     */
+    private fun LinkProblem.waitBeforeRetry(usual: Duration): Duration? {
+        if (!isTransient) return null
+        val asked = ((this as? LinkProblem.Request)?.trouble as? RequestTrouble.Http)?.retryAfterSeconds?.seconds
+        return maxOf(usual, asked ?: usual).takeIf { it <= MAX_RETRY_AFTER }
+    }
+
+    /** One pass from the gate to the CDN. A gate link that the CDN refuses is replaced once. */
+    private suspend fun probeOnce(
+        url: String,
+        expectedSize: Long,
+        expectedMd5: String?,
+        tag: Any?,
+    ): FirmwareUrlProbeResult {
+        val link = when (val gate = FirmwareDownloadGate.resolve(url, httpClient, tag)) {
+            is FirmwareDownloadGateResult.Success -> gate.resolvedUrl
+            is FirmwareDownloadGateResult.Failure -> return FirmwareUrlProbeResult.Failure(gate.problem)
+        }
+        val result = probeLink(link, expectedSize, expectedMd5, tag)
+        if (!FirmwareDownloadGate.isOplusDownloadGate(url) || !result.isLinkRefused) return result
+
+        val freshLink = when (val gate = FirmwareDownloadGate.resolve(url, httpClient, tag)) {
+            is FirmwareDownloadGateResult.Success -> gate.resolvedUrl
+            is FirmwareDownloadGateResult.Failure -> return FirmwareUrlProbeResult.Failure(gate.problem)
+        }
+        // The gate hands out the same link for some minutes. The CDN has already refused that one.
+        return if (freshLink == link) result else probeLink(freshLink, expectedSize, expectedMd5, tag)
+    }
+
+    private val FirmwareUrlProbeResult.isLinkRefused: Boolean
+        get() {
+            val problem = (this as? FirmwareUrlProbeResult.Failure)?.problem
+            val status = ((problem as? LinkProblem.Request)?.trouble as? RequestTrouble.Http)?.code
+            return problem == LinkProblem.PackageGone || status == 403 || status == 410
+        }
+
+    private suspend fun probeLink(
+        link: String,
+        expectedSize: Long,
+        expectedMd5: String?,
+        tag: Any?,
+    ): FirmwareUrlProbeResult = try {
+        val (result, cdnUrl) = probeCdn(link, expectedSize, expectedMd5, tag)
+        // Some CN full packages have left the manual bucket but still exist on the
+        // automatic CDN. Keep the exact object path and signature, and verify that response
+        // too. A second 404 ends the attempt; it must never become a successful size probe.
+        val fallback = if (result.isPackageGone) automaticCdnFallback(cdnUrl) else null
+        if (fallback == null) result else probeCdn(fallback.toString(), expectedSize, expectedMd5, tag).first
+    } catch (e: IOException) {
+        FirmwareUrlProbeResult.Failure(LinkProblem.Request(e.toTrouble()))
+    } catch (_: IllegalArgumentException) {
+        FirmwareUrlProbeResult.Failure(LinkProblem.Malformed("not an http or https address"))
+    }
+
+    private val FirmwareUrlProbeResult.isPackageGone: Boolean
+        get() = this is FirmwareUrlProbeResult.Failure && problem == LinkProblem.PackageGone
 
     private suspend fun probeCdn(
         url: String,
@@ -79,53 +143,33 @@ internal class FirmwareUrlProbe(
     }
 
     private fun parseResponse(resp: Response, expectedSize: Long, expectedMd5: String?): FirmwareUrlProbeResult {
-        var rejectionCode: String? = null
         val totalSize = when {
             resp.code == 206 -> {
-                val range = parseContentRange(resp.header("Content-Range"))
-                    ?: return failure("Invalid Content-Range: ${resp.header("Content-Range") ?: "(missing)"}")
-                if (range.start != 0L || range.end != 0L) {
-                    return failure("Unexpected Content-Range for bytes=0-0: ${resp.header("Content-Range")}")
+                val header = resp.header("Content-Range")
+                val range = parseContentRange(header)
+                if (range == null || range.start != 0L || range.end != 0L) {
+                    return failure(LinkProblem.Malformed("Content-Range for bytes=0-0: ${header ?: "missing"}"))
                 }
                 range.totalSize
             }
             resp.isSuccessful -> {
-                val cl = resp.header("Content-Length")?.toLongOrNull()
+                val length = resp.header("Content-Length")?.toLongOrNull()
                     ?: resp.body.contentLength().takeIf { it >= 0 }
-                    ?: return failure("Missing Content-Length")
-                // OPPO's downloadCheck gate returns HTTP 200 with a tiny JSON body
-                // (~49 B) like {"body":null,"errMsg":"2306","responseCode":2306} when
-                // it rejects a request. Peek the body so we can surface the real cause.
-                if (cl in 1..MAX_REJECTION_BODY_BYTES) {
-                    rejectionCode = decodeRejectionCode(resp)
+                    ?: return failure(LinkProblem.Malformed("Content-Length missing"))
+                // A gate this check does not recognise by its address answers with its short JSON.
+                if (length in 1..FirmwareDownloadGate.MAX_REJECTION_BODY_BYTES) {
+                    FirmwareDownloadGate.rejection(resp)?.let { return failure(it) }
                 }
-                cl
+                length
             }
-            else -> {
-                return FirmwareUrlProbeResult.Failure(
-                    detail = "HTTP ${resp.code}: ${resp.message}",
-                    retryable = resp.code == 403 ||
-                        resp.code == 410 ||
-                        resp.code == 408 ||
-                        resp.code == 429 ||
-                        resp.code in 500..599,
-                    httpCode = resp.code,
-                )
-            }
+            resp.code == 404 -> return failure(LinkProblem.PackageGone)
+            else -> return failure(LinkProblem.Request(resp.toTrouble()))
         }
-
-        validateFirmwareSize(totalSize, expectedSize)?.let { problem ->
-            return FirmwareUrlProbeResult.Failure(
-                detail = rejectionCode?.let { "Anti-leech rejection (responseCode: $it)" } ?: problem,
-                retryable = true,
-                observedSize = totalSize,
-                rejectionCode = rejectionCode,
-            )
-        }
+        firmwareSizeProblem(totalSize, expectedSize)?.let { return failure(it) }
 
         val md5 = resp.header("x-amz-meta-filemd5")?.trim()?.takeIf { it.isNotEmpty() }
         if (!expectedMd5.isNullOrBlank() && md5 != null && !md5.equals(expectedMd5.trim(), ignoreCase = true)) {
-            return FirmwareUrlProbeResult.Failure("MD5 mismatch between catalog and CDN", retryable = false)
+            return failure(LinkProblem.ChecksumMismatch)
         }
         return FirmwareUrlProbeResult.Success(
             totalSize = totalSize,
@@ -135,17 +179,14 @@ internal class FirmwareUrlProbe(
         )
     }
 
-    private fun decodeRejectionCode(resp: Response): String? = runCatching {
-        val text = resp.peekBody(MAX_REJECTION_BODY_BYTES).string()
-        REJECTION_CODE_RE.find(text)?.groupValues?.get(1)
-    }.getOrNull()
-
-    private fun failure(detail: String): FirmwareUrlProbeResult.Failure =
-        FirmwareUrlProbeResult.Failure(detail = detail, retryable = true)
+    private fun failure(problem: LinkProblem) = FirmwareUrlProbeResult.Failure(problem)
 
     private companion object {
-        const val MAX_REJECTION_BODY_BYTES = 2048L
-        val REJECTION_CODE_RE = Regex(""""responseCode"\s*:\s*"?(\d+)"?""")
+        val RETRY_PAUSES = listOf(1.seconds, 2.seconds)
+        val MAX_RETRY_AFTER = 10.seconds
+
+        /** Leaves room for both retries after the longest wait a server may ask for. */
+        val RETRY_LIMIT = 25.seconds
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -162,12 +203,5 @@ internal sealed interface FirmwareUrlProbeResult {
         val resolvedUrl: String,
     ) : FirmwareUrlProbeResult
 
-    data class Failure(
-        val detail: String,
-        val retryable: Boolean,
-        val observedSize: Long? = null,
-        val httpCode: Int? = null,
-        /** OPPO `downloadCheck` `responseCode` when the body looks like an anti-leech rejection. */
-        val rejectionCode: String? = null,
-    ) : FirmwareUrlProbeResult
+    data class Failure(val problem: LinkProblem) : FirmwareUrlProbeResult
 }

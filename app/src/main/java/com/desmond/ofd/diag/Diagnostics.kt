@@ -1,6 +1,7 @@
 package com.desmond.ofd.diag
 
 import com.desmond.ofd.BuildConfig
+import com.desmond.ofd.http.withoutLocalAddress
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.URLDecoder
 
@@ -131,7 +132,7 @@ fun CheckDiagnostics.render(): String = buildString {
         appendLine()
         appendLine("Install id   $it")
     }
-}.let(::redactMirrorIdentifiers)
+}.let(::withoutLocalAddress).let(::redactMirrorIdentifiers)
 
 fun DownloadDiagnostics.render(error: String): String = buildString {
     appendLine("OPlus Firmware ${check.appVersion} (${check.appVersionCode}) — download failure")
@@ -149,7 +150,7 @@ fun DownloadDiagnostics.render(error: String): String = buildString {
     appendLine()
     appendLine("Error")
     error.trim().lines().forEach { appendLine("  $it") }
-}.let(::redactMirrorIdentifiers)
+}.let(::withoutLocalAddress).let(::redactMirrorIdentifiers)
 
 private fun StringBuilder.appendDevice(device: DeviceDiagnostics) {
     appendLine("Device")

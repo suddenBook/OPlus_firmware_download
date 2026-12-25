@@ -43,8 +43,11 @@ import com.desmond.ofd.firmware.FirmwareSource
 import com.desmond.ofd.firmware.FirmwareUrlProbe
 import com.desmond.ofd.firmware.firmwareSourceFor
 import com.desmond.ofd.firmware.FirmwareUrlProbeResult
+import com.desmond.ofd.firmware.LinkProblem
 import com.desmond.ofd.firmware.formatFirmwareBytes
 import com.desmond.ofd.firmware.parseFirmwareUrlExpiresEpochSeconds
+import com.desmond.ofd.firmware.technicalDetail
+import com.desmond.ofd.http.withoutLocalAddress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -403,7 +406,9 @@ class HomeViewModel(
             is OtaResult.NetworkError -> BackendOutcome.Failure(
                 backendMessage(
                     R.string.backend_error_network,
-                    r.cause.message ?: r.cause::class.simpleName ?: getApplication<Application>().getString(R.string.backend_error_unknown),
+                    withoutLocalAddress(
+                        r.cause.message ?: r.cause::class.simpleName ?: getApplication<Application>().getString(R.string.backend_error_unknown),
+                    ),
                 ),
             )
             is OtaResult.CryptoError -> BackendOutcome.Failure(
@@ -425,7 +430,7 @@ class HomeViewModel(
     }
 
     private suspend fun preflightSelectedRealmeOta(selected: RealmeOtaDownloadSelection.Success): BackendOutcome {
-        var lastFailure: FirmwareUrlProbeResult.Failure? = null
+        var problem: LinkProblem? = null
         for (url in selected.downloadUrls) {
             when (val probe = firmwareUrlProbe.probe(url, expectedSize = selected.sizeBytes, expectedMd5 = selected.md5)) {
                 // Keep the URL that actually worked, not the resolved one: it is the gate, and
@@ -440,25 +445,17 @@ class HomeViewModel(
                     securityPatch = selected.securityPatch,
                     expiresAtEpochSeconds = parseFirmwareUrlExpiresEpochSeconds(probe.resolvedUrl),
                 )
-                is FirmwareUrlProbeResult.Failure -> lastFailure = probe
+                is FirmwareUrlProbeResult.Failure -> problem = probe.problem
             }
         }
-        val failure = lastFailure
-            ?: return BackendOutcome.Failure(backendMessage(R.string.backend_error_no_download_url))
         return BackendOutcome.Failure(
-            when {
-                failure.rejectionCode != null -> backendMessage(
-                    R.string.backend_error_antileech_rejected,
-                    failure.rejectionCode,
-                )
-                failure.observedSize != null -> backendMessage(
-                    R.string.backend_error_invalid_firmware_size,
-                    formatFirmwareBytes(failure.observedSize),
-                )
-                else -> backendMessage(
-                    R.string.backend_error_download_link_unverified,
-                    failure.detail,
-                )
+            when (val last = problem) {
+                null -> backendMessage(R.string.backend_error_no_download_url)
+                is LinkProblem.AntiLeech ->
+                    backendMessage(R.string.backend_error_antileech_rejected, last.code)
+                is LinkProblem.WrongSize ->
+                    backendMessage(R.string.backend_error_invalid_firmware_size, formatFirmwareBytes(last.observed))
+                else -> backendMessage(R.string.backend_error_download_link_unverified, last.technicalDetail())
             },
         )
     }

@@ -120,6 +120,8 @@ and checksum. Firmware checks, Copy URL, initial downloads, and in-flight URL
 refreshes all use this resolver. A failed probe is reported before writing a
 file; it is not interpreted as a server without range support.
 
+If the CDN refuses a link that came from a gate, the resolver asks the gate once for a fresh one and checks that, unless the gate hands out the same link again. Firmware checks and Copy URL also repeat a check up to twice after a problem that may pass, such as a lost connection or a server error, unless it has already taken long. Downloads leave that to their own retries.
+
 Foreground work starts as soon as a save location is selected, including the
 Mirror token exchange. It stops when transfers and verification finish, even
 when completed cards remain in the Downloads tab.

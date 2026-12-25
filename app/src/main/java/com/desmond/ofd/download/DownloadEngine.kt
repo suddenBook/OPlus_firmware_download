@@ -3,14 +3,20 @@ package com.desmond.ofd.download
 import android.content.ContentResolver
 import android.net.Uri
 import android.util.Log
+import com.desmond.ofd.firmware.FirmwareDownloadGate
 import com.desmond.ofd.firmware.FirmwareUrlProbe
 import com.desmond.ofd.firmware.FirmwareUrlProbeResult
+import com.desmond.ofd.firmware.LinkProblem
+import com.desmond.ofd.firmware.isTransient
+import com.desmond.ofd.firmware.technicalDetail
 import com.desmond.ofd.firmware.validateFirmwareSize
 import com.desmond.ofd.http.FIRMWARE_ID_HEADER
 import com.desmond.ofd.http.FIRMWARE_ID_VALUE
 import com.desmond.ofd.http.FIRMWARE_USER_AGENT
+import com.desmond.ofd.http.RequestTrouble
 import com.desmond.ofd.http.await
 import com.desmond.ofd.http.parseContentRange
+import com.desmond.ofd.http.withoutLocalAddress
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -69,7 +75,8 @@ class DownloadEngine(
 
     /** Carries the status code so callers can tell "link expired" from a generic transport error. */
     private class ChunkHttpException(val code: Int, message: String) : IOException(message)
-    private class ProbeException(val failure: FirmwareUrlProbeResult.Failure) : IOException(failure.detail)
+    private class ProbeException(val problem: LinkProblem, val fromGate: Boolean) :
+        IOException(problem.technicalDetail())
 
     suspend fun download(
         downloadId: String,
@@ -83,10 +90,7 @@ class DownloadEngine(
         val probe = try {
             resolveDownloadLink(downloadId, urlProvider(), expectedSize, expectedMd5)
         } catch (e: ProbeException) {
-            val code = e.failure.httpCode
-            return if (code != null) {
-                DownloadOutcome.HttpError(code, e.failure.detail.substringAfter("HTTP $code: ", e.failure.detail))
-            } else DownloadOutcome.IoError(formatThrowable("download probe", targetUri, e))
+            return outcomeOf(e, targetUri)
         } catch (e: IOException) {
             return DownloadOutcome.IoError(formatThrowable("download link", targetUri, e))
         }
@@ -172,10 +176,33 @@ class DownloadEngine(
         expectedSize: Long,
         expectedMd5: String?,
     ): FirmwareUrlProbeResult.Success = when (
-        val result = firmwareUrlProbe.probe(url, expectedSize, downloadId, expectedMd5)
+        // Chunks and the coordinator retry on their own.
+        val result = firmwareUrlProbe.probe(url, expectedSize, downloadId, expectedMd5, retryTransient = false)
     ) {
         is FirmwareUrlProbeResult.Success -> result
-        is FirmwareUrlProbeResult.Failure -> throw ProbeException(result)
+        is FirmwareUrlProbeResult.Failure ->
+            throw ProbeException(result.problem, fromGate = FirmwareDownloadGate.isOplusDownloadGate(url))
+    }
+
+    /**
+     * What a failed link check means for the download. The caller may start over after an error
+     * with a status or an I/O error, so only trouble that can pass becomes one of these. So does
+     * a package that is gone behind a link without a gate, because its provider may have another
+     * link. A gate has already been asked for one.
+     */
+    private fun outcomeOf(e: ProbeException, targetUri: Uri): DownloadOutcome {
+        val problem = e.problem
+        val trouble = (problem as? LinkProblem.Request)?.trouble
+        return when {
+            trouble is RequestTrouble.Http ->
+                DownloadOutcome.HttpError(trouble.code, "download link could not be checked")
+            trouble != null -> DownloadOutcome.IoError(formatThrowable("download probe", targetUri, e))
+            problem is LinkProblem.GateError && problem.isTransient ->
+                DownloadOutcome.HttpError(problem.code.toInt(), problem.technicalDetail())
+            problem == LinkProblem.PackageGone && !e.fromGate ->
+                DownloadOutcome.HttpError(404, problem.technicalDetail())
+            else -> DownloadOutcome.LinkRejected("Download link: ${problem.technicalDetail()}")
+        }
     }
 
     private fun fixedThreadCount(totalSize: Long): Int {
@@ -556,6 +583,9 @@ class DownloadEngine(
         data class Success(val totalSize: Long) : DownloadOutcome
         data class HttpError(val code: Int, val message: String) : DownloadOutcome
         data class IoError(val message: String) : DownloadOutcome
+
+        /** The link cannot be used, and starting over would not change that. */
+        data class LinkRejected(val message: String) : DownloadOutcome
     }
 
     private data class Chunk(val index: Int, val start: Long, val end: Long) {
@@ -585,7 +615,7 @@ internal fun formatThrowable(stage: String, uri: Uri, throwable: Throwable): Str
 internal fun formatMessage(stage: String, uri: Uri, detail: String): String =
     "Stage: $stage\n" +
         "Uri: ${uri.scheme ?: "unknown"}://${uri.authority ?: "unknown"}\n" +
-        detail
+        withoutLocalAddress(detail)
 
 private fun downloadCanceled(cause: Throwable): CancellationException =
     CancellationException("Download canceled").apply { initCause(cause) }

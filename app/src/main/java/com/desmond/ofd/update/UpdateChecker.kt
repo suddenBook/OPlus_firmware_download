@@ -1,6 +1,7 @@
 package com.desmond.ofd.update
 
 import com.desmond.ofd.http.await
+import com.desmond.ofd.http.withoutLocalAddress
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -68,7 +69,7 @@ object UpdateChecker {
             }
         }.getOrElse { t ->
             if (t is CancellationException) throw t
-            Result.Failed(t.message ?: t::class.simpleName ?: "unknown")
+            Result.Failed(withoutLocalAddress(t.message ?: t::class.simpleName ?: "unknown"))
         }
     }
 

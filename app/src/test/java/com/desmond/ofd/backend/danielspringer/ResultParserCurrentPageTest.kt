@@ -77,8 +77,8 @@ class ResultParserCurrentPageTest {
 
     @Test fun the_google_fonts_link_on_the_page_is_not_mistaken_for_firmware() {
         // The real hazard of a loose strategy: this page references fonts.googleapis.com, and
-        // googleapis.com is an allowed firmware host for some NA builds. Only the path check
-        // keeps a stylesheet from being handed to the downloader.
+        // some NA builds come from android.googleapis.com, a host of the same domain. A
+        // stylesheet must not be handed to the downloader.
         assertTrue(html.contains("fonts.googleapis.com"))
         assertTrue(!ResultParser.looksLikeFirmwareUrl("https://fonts.googleapis.com/css2?family=Inter"))
     }

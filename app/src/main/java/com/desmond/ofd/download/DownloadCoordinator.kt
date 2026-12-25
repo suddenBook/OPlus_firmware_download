@@ -266,6 +266,10 @@ object DownloadCoordinator {
                 update(id, DownloadState.Active(params, 0L, params.expectedSize, 0L))
                 runWithRetries(context, id, params, md5RetriesLeft, networkRetriesLeft - 1)
             }
+            is DownloadEngine.DownloadOutcome.LinkRejected -> {
+                deletePartialFile(context, params.targetUri)
+                update(id, DownloadState.Failed(params, outcome.message))
+            }
             is DownloadEngine.DownloadOutcome.HttpError -> {
                 // Refresh stale links and retry a missing CDN object through the shared resolver.
                 val transient = outcome.code in 500..599 ||
