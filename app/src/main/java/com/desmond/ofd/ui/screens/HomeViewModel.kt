@@ -19,13 +19,9 @@ import com.desmond.ofd.backend.mirror.MirrorLookup
 import com.desmond.ofd.backend.mirror.MirrorResolution
 import com.desmond.ofd.backend.mirror.MirrorUnavailableReason
 import com.desmond.ofd.backend.pickWinner
-import com.desmond.ofd.backend.realmeota.data.OtaRequestParams
-import com.desmond.ofd.backend.realmeota.network.OtaResult
-import com.desmond.ofd.backend.realmeota.network.RealmeOtaDownloadFailure
-import com.desmond.ofd.backend.realmeota.network.RealmeOtaDownloadSelection
-import com.desmond.ofd.backend.realmeota.network.RealmeOtaDownloadSelector
-import com.desmond.ofd.backend.realmeota.network.RealmeOtaVersionCandidates
-import com.desmond.ofd.backend.realmeota.network.RealmeOtaClient
+import com.desmond.ofd.backend.realmeota.RealmeOtaLookup
+import com.desmond.ofd.backend.realmeota.RealmeOtaProblem
+import com.desmond.ofd.backend.realmeota.RealmeOtaSource
 import com.desmond.ofd.device.DeviceProps
 import com.desmond.ofd.device.DeviceSnapshot
 import com.desmond.ofd.device.SaleRegion
@@ -41,13 +37,12 @@ import com.desmond.ofd.diag.hostOf
 import com.desmond.ofd.diag.redactSafUri
 import com.desmond.ofd.firmware.FirmwareSource
 import com.desmond.ofd.firmware.FirmwareUrlProbe
-import com.desmond.ofd.firmware.firmwareSourceFor
 import com.desmond.ofd.firmware.FirmwareUrlProbeResult
 import com.desmond.ofd.firmware.LinkProblem
 import com.desmond.ofd.firmware.formatFirmwareBytes
-import com.desmond.ofd.firmware.parseFirmwareUrlExpiresEpochSeconds
 import com.desmond.ofd.firmware.technicalDetail
-import com.desmond.ofd.http.withoutLocalAddress
+import com.desmond.ofd.http.RequestTrouble
+import com.desmond.ofd.http.technicalDetail
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -136,7 +131,7 @@ sealed interface HomeUiState {
 
 class HomeViewModel(
     application: Application,
-    private val realmeOtaClient: RealmeOtaClient = RealmeOtaClient(),
+    private val realmeOtaSource: RealmeOtaSource = RealmeOtaSource(),
     private val danielspringerSource: DanielspringerSource = DanielspringerSource(application),
     private val mirrorClient: MirrorClient = MirrorClient(application),
     private val getSnapshot: () -> DeviceSnapshot = { DeviceProps.snapshot(useShellFallback = true) },
@@ -167,14 +162,7 @@ class HomeViewModel(
             // Without the phone's region any result could be another region's build.
             val region = snapshot.saleRegion
                 ?: return@launch fail(R.string.error_read_device_properties)
-            val params = OtaRequestParams(
-                model = snapshot.productName,
-                otaVersion = snapshot.otaVersion.orEmpty(),
-                ruiVersion = snapshot.ruiVersion,
-                nvIdentifier = snapshot.nvId,
-                region = region.server,
-            )
-            runCheck(params, snapshot, region)
+            runCheck(snapshot, region)
         }
     }
 
@@ -319,12 +307,12 @@ class HomeViewModel(
             },
         )
 
-    private suspend fun runCheck(params: OtaRequestParams, snapshot: DeviceSnapshot, region: SaleRegion) {
+    private suspend fun runCheck(snapshot: DeviceSnapshot, region: SaleRegion) {
         // Each branch is wrapped: these run as siblings under one coroutineScope, so an uncaught
         // throw in any of them would cancel the others, leave the UI stuck on Loading, and escape
         // viewModelScope into a crash.
         val (realme, springer, mirror) = coroutineScope {
-            val realmeDeferred = async { guarded { runRealmeOta(params) } }
+            val realmeDeferred = async { guarded { realmeOtaOutcome(snapshot) } }
             val springerDeferred = async { guarded { danielspringerOutcome(snapshot.modelCode, region) } }
             val mirrorDeferred = async { guarded { mirrorOutcome(snapshot.modelCode) } }
             Triple(realmeDeferred.await(), springerDeferred.await(), mirrorDeferred.await())
@@ -340,7 +328,7 @@ class HomeViewModel(
             },
         )
         _state.value = HomeUiState.Result(
-            marketingName = snapshot.marketName ?: params.model,
+            marketingName = snapshot.marketName ?: snapshot.productName,
             device = snapshot.toDiagnostics(),
             realmeOta = realme,
             danielspringer = springer,
@@ -358,7 +346,10 @@ class HomeViewModel(
             throw e
         } catch (t: Throwable) {
             BackendOutcome.Failure(
-                BackendMessage.Raw(t.message ?: t::class.simpleName ?: "unknown error"),
+                BackendMessage.Raw(
+                    t.message ?: t::class.simpleName
+                        ?: getApplication<Application>().getString(R.string.backend_error_unknown),
+                ),
             )
         }
 
@@ -383,133 +374,56 @@ class HomeViewModel(
         _state.value = HomeUiState.Error(getApplication<Application>().getString(messageResId))
     }
 
-    private suspend fun runRealmeOta(params: OtaRequestParams): BackendOutcome {
-        var bestOutcome: BackendOutcome? = null
-        for (candidate in realmeOtaQueryCandidates(params)) {
-            val outcome = runRealmeOtaOnce(candidate)
-            if (outcome is BackendOutcome.Success) return outcome
-            bestOutcome = preferRealmeFailure(bestOutcome, outcome)
+    private suspend fun realmeOtaOutcome(snapshot: DeviceSnapshot): BackendOutcome =
+        when (val lookup = realmeOtaSource.latest(snapshot)) {
+            is RealmeOtaLookup.Found -> BackendOutcome.Success(
+                versionName = lookup.versionName,
+                realOtaVersion = lookup.realOtaVersion,
+                source = lookup.source,
+                displayUrl = lookup.displayUrl,
+                sizeBytes = lookup.sizeBytes,
+                md5 = lookup.md5,
+                securityPatch = lookup.securityPatch,
+                expiresAtEpochSeconds = lookup.expiresAtEpochSeconds,
+            )
+            is RealmeOtaLookup.Failed -> BackendOutcome.Failure(realmeOtaMessage(lookup))
         }
-        return bestOutcome ?: BackendOutcome.Failure(backendMessage(R.string.backend_error_unknown))
-    }
 
-    private suspend fun runRealmeOtaOnce(params: OtaRequestParams): BackendOutcome =
-        when (val r = realmeOtaClient.query(params)) {
-            is OtaResult.Success -> preflightRealmeOtaSuccess(r)
-            is OtaResult.HttpError -> BackendOutcome.Failure(
-                backendMessage(
+    private fun realmeOtaMessage(failed: RealmeOtaLookup.Failed): BackendMessage {
+        fun text(@StringRes resId: Int): String = getApplication<Application>().getString(resId)
+        return when (val problem = failed.problem) {
+            RealmeOtaProblem.OtaVersionUnreadable, RealmeOtaProblem.RegionUnreadable ->
+                backendMessage(R.string.error_read_device_properties)
+            is RealmeOtaProblem.Request -> when (val trouble = problem.trouble) {
+                is RequestTrouble.Http -> backendMessage(
                     R.string.backend_error_http,
-                    r.code.toString(),
-                    r.errMsg ?: getApplication<Application>().getString(R.string.backend_error_no_message),
-                ),
-            )
-            is OtaResult.NetworkError -> BackendOutcome.Failure(
-                backendMessage(
-                    R.string.backend_error_network,
-                    withoutLocalAddress(
-                        r.cause.message ?: r.cause::class.simpleName ?: getApplication<Application>().getString(R.string.backend_error_unknown),
-                    ),
-                ),
-            )
-            is OtaResult.CryptoError -> BackendOutcome.Failure(
-                backendMessage(
-                    R.string.backend_error_crypto,
-                    r.cause.message ?: r.cause::class.simpleName ?: getApplication<Application>().getString(R.string.backend_error_unknown),
-                ),
-            )
-            is OtaResult.ContentError -> BackendOutcome.Failure(
-                backendMessage(R.string.backend_error_content, r.checkFailReason),
-            )
-        }
-
-    private suspend fun preflightRealmeOtaSuccess(result: OtaResult.Success): BackendOutcome {
-        return when (val selected = RealmeOtaDownloadSelector.select(result.response)) {
-            is RealmeOtaDownloadSelection.Success -> preflightSelectedRealmeOta(selected)
-            is RealmeOtaDownloadSelection.Failure -> mapRealmeSelectionFailure(selected)
-        }
-    }
-
-    private suspend fun preflightSelectedRealmeOta(selected: RealmeOtaDownloadSelection.Success): BackendOutcome {
-        var problem: LinkProblem? = null
-        for (url in selected.downloadUrls) {
-            when (val probe = firmwareUrlProbe.probe(url, expectedSize = selected.sizeBytes, expectedMd5 = selected.md5)) {
-                // Keep the URL that actually worked, not the resolved one: it is the gate, and
-                // re-hitting it is what lets the download survive its own signature expiring.
-                is FirmwareUrlProbeResult.Success -> return BackendOutcome.Success(
-                    versionName = selected.versionName,
-                    realOtaVersion = selected.realOtaVersion,
-                    source = firmwareSourceFor(url),
-                    displayUrl = probe.resolvedUrl,
-                    sizeBytes = probe.totalSize,
-                    md5 = selected.md5 ?: probe.md5,
-                    securityPatch = selected.securityPatch,
-                    expiresAtEpochSeconds = parseFirmwareUrlExpiresEpochSeconds(probe.resolvedUrl),
+                    trouble.code.toString(),
+                    text(R.string.backend_error_source_unavailable),
                 )
-                is FirmwareUrlProbeResult.Failure -> problem = probe.problem
+                else -> backendMessage(R.string.backend_error_network, trouble.technicalDetail())
+            }
+            RealmeOtaProblem.NoPackage, is RealmeOtaProblem.OtherRegion ->
+                backendMessage(R.string.backend_error_no_download_packet)
+            is RealmeOtaProblem.Refused -> backendMessage(
+                R.string.backend_error_content,
+                listOfNotNull(problem.code, problem.text ?: text(R.string.backend_error_no_message)).joinToString(": "),
+            )
+            is RealmeOtaProblem.UnexpectedAnswer -> backendMessage(R.string.backend_error_content, problem.detail)
+            RealmeOtaProblem.RegionUnconfirmed -> backendMessage(R.string.backend_error_content, "nvId16: -")
+            RealmeOtaProblem.AttestationRequired -> backendMessage(R.string.backend_error_gka_required)
+            RealmeOtaProblem.NoLink -> backendMessage(R.string.backend_error_no_download_url)
+            is RealmeOtaProblem.Link -> when (val link = problem.problem) {
+                is LinkProblem.AntiLeech -> backendMessage(R.string.backend_error_antileech_rejected, link.code)
+                is LinkProblem.WrongSize -> backendMessage(
+                    R.string.backend_error_invalid_firmware_size,
+                    formatFirmwareBytes(link.observed),
+                )
+                else -> backendMessage(
+                    R.string.backend_error_download_link_unverified,
+                    listOfNotNull(failed.offeredVersion, link.technicalDetail()).joinToString(": "),
+                )
             }
         }
-        return BackendOutcome.Failure(
-            when (val last = problem) {
-                null -> backendMessage(R.string.backend_error_no_download_url)
-                is LinkProblem.AntiLeech ->
-                    backendMessage(R.string.backend_error_antileech_rejected, last.code)
-                is LinkProblem.WrongSize ->
-                    backendMessage(R.string.backend_error_invalid_firmware_size, formatFirmwareBytes(last.observed))
-                else -> backendMessage(R.string.backend_error_download_link_unverified, last.technicalDetail())
-            },
-        )
-    }
-
-    private fun mapRealmeSelectionFailure(selected: RealmeOtaDownloadSelection.Failure): BackendOutcome.Failure =
-        BackendOutcome.Failure(
-            when (selected.reason) {
-                RealmeOtaDownloadFailure.NO_DOWNLOAD_PACKET ->
-                    backendMessage(R.string.backend_error_no_download_packet)
-                RealmeOtaDownloadFailure.NO_DOWNLOAD_URL ->
-                    backendMessage(R.string.backend_error_no_download_url)
-                RealmeOtaDownloadFailure.INVALID_FIRMWARE_SIZE ->
-                    backendMessage(
-                        R.string.backend_error_invalid_firmware_size,
-                        formatFirmwareBytes(selected.observedSize ?: -1L),
-                    )
-                RealmeOtaDownloadFailure.GKA_ATTESTATION_REQUIRED ->
-                    backendMessage(R.string.backend_error_gka_required)
-            },
-        )
-
-    private fun realmeOtaQueryCandidates(params: OtaRequestParams): List<OtaRequestParams> {
-        return RealmeOtaVersionCandidates.versions(params.model, params.otaVersion)
-            .map { params.copy(otaVersion = it) }
-    }
-
-    private fun preferRealmeFailure(current: BackendOutcome?, candidate: BackendOutcome): BackendOutcome {
-        if (current !is BackendOutcome.Failure) return candidate
-        if (candidate !is BackendOutcome.Failure) return current
-        return if (realmeFailurePriority(candidate) > realmeFailurePriority(current)) candidate else current
-    }
-
-    private fun realmeFailurePriority(outcome: BackendOutcome.Failure): Int {
-        val message = outcome.message
-        if (message is BackendMessage.Resource) {
-            return when (message.resId) {
-                R.string.backend_error_antileech_rejected -> 60
-                R.string.backend_error_download_link_unverified -> 50
-                R.string.backend_error_invalid_firmware_size -> 45
-                R.string.backend_error_network -> 40
-                R.string.backend_error_crypto -> 35
-                R.string.backend_error_no_download_packet,
-                R.string.backend_error_no_download_url
-                -> 30
-                R.string.backend_error_content -> 20
-                R.string.backend_error_http -> {
-                    val code = message.args.firstOrNull()
-                    val detail = message.args.getOrNull(1).orEmpty()
-                    if (code == "2004" && detail.contains("Result is empty", ignoreCase = true)) 10 else 25
-                }
-                else -> 20
-            }
-        }
-        return 20
     }
 
     private suspend fun danielspringerOutcome(modelCode: String, region: SaleRegion): BackendOutcome =

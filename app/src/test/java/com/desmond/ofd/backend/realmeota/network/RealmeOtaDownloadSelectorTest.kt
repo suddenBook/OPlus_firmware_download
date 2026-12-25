@@ -1,5 +1,6 @@
 package com.desmond.ofd.backend.realmeota.network
 
+import com.desmond.ofd.backend.realmeota.RealmeOtaProblem
 import com.desmond.ofd.backend.realmeota.data.Component
 import com.desmond.ofd.backend.realmeota.data.ComponentPacket
 import com.desmond.ofd.backend.realmeota.data.OtaResponseDto
@@ -17,7 +18,7 @@ class RealmeOtaDownloadSelectorTest {
             md5 = "abc123",
         )
 
-        val selected = RealmeOtaDownloadSelector.select(response)
+        val selected = RealmeOtaDownloadSelector.select(response, CN_NV_ID)
 
         assertTrue(selected is RealmeOtaDownloadSelection.Success)
         selected as RealmeOtaDownloadSelection.Success
@@ -41,7 +42,7 @@ class RealmeOtaDownloadSelectorTest {
             size = TWO_GIB.toString(),
         )
 
-        val selected = RealmeOtaDownloadSelector.select(response)
+        val selected = RealmeOtaDownloadSelector.select(response, CN_NV_ID)
 
         assertTrue(selected is RealmeOtaDownloadSelection.Success)
         selected as RealmeOtaDownloadSelection.Success
@@ -58,12 +59,26 @@ class RealmeOtaDownloadSelectorTest {
             size = "49",
         )
 
-        val selected = RealmeOtaDownloadSelector.select(response)
+        val selected = RealmeOtaDownloadSelector.select(response, CN_NV_ID)
 
         assertTrue(selected is RealmeOtaDownloadSelection.Failure)
         selected as RealmeOtaDownloadSelection.Failure
-        assertEquals(RealmeOtaDownloadFailure.INVALID_FIRMWARE_SIZE, selected.reason)
-        assertEquals(49L, selected.observedSize)
+        assertEquals(RealmeOtaProblem.UnexpectedAnswer("package size 49"), selected.problem)
+    }
+
+    @Test fun rejects_an_unreadable_packet_size() {
+        val response = otaResponse(
+            manualUrl = null,
+            autoUrl = "https://component-ota-cn.allawntech.com/downloadCheck?tr=auto",
+            size = "2 GB",
+        )
+
+        val selected = RealmeOtaDownloadSelector.select(response, CN_NV_ID)
+
+        assertEquals(
+            RealmeOtaDownloadSelection.Failure(RealmeOtaProblem.UnexpectedAnswer("package size is not a number")),
+            selected,
+        )
     }
 
     @Test fun rejects_missing_download_url() {
@@ -73,11 +88,18 @@ class RealmeOtaDownloadSelectorTest {
             size = TWO_GIB.toString(),
         )
 
-        val selected = RealmeOtaDownloadSelector.select(response)
+        val selected = RealmeOtaDownloadSelector.select(response, CN_NV_ID)
 
         assertTrue(selected is RealmeOtaDownloadSelection.Failure)
         selected as RealmeOtaDownloadSelection.Failure
-        assertEquals(RealmeOtaDownloadFailure.NO_DOWNLOAD_URL, selected.reason)
+        assertEquals(RealmeOtaProblem.NoLink, selected.problem)
+    }
+
+    @Test fun an_answer_without_any_build_is_no_question_of_the_region() {
+        assertEquals(
+            RealmeOtaDownloadSelection.Failure(RealmeOtaProblem.NoPackage),
+            RealmeOtaDownloadSelector.select(OtaResponseDto(), CN_NV_ID),
+        )
     }
 
     @Test fun rejects_gka_builds_even_with_a_valid_packet() {
@@ -88,11 +110,11 @@ class RealmeOtaDownloadSelectorTest {
             gkaReq = 1,
         )
 
-        val selected = RealmeOtaDownloadSelector.select(response)
+        val selected = RealmeOtaDownloadSelector.select(response, CN_NV_ID)
 
         assertTrue(selected is RealmeOtaDownloadSelection.Failure)
         selected as RealmeOtaDownloadSelection.Failure
-        assertEquals(RealmeOtaDownloadFailure.GKA_ATTESTATION_REQUIRED, selected.reason)
+        assertEquals(RealmeOtaProblem.AttestationRequired, selected.problem)
     }
 
     @Test fun ocs_builds_gka_zero_are_selected_normally() {
@@ -103,7 +125,7 @@ class RealmeOtaDownloadSelectorTest {
             gkaReq = 0,
         )
 
-        assertTrue(RealmeOtaDownloadSelector.select(response) is RealmeOtaDownloadSelection.Success)
+        assertTrue(RealmeOtaDownloadSelector.select(response, CN_NV_ID) is RealmeOtaDownloadSelection.Success)
     }
 
     private fun otaResponse(
@@ -117,6 +139,7 @@ class RealmeOtaDownloadSelectorTest {
         versionName = "PKJ110_16.0.5.702(CN01)",
         securityPatch = "2026-03-01",
         gkaReq = gkaReq,
+        nvId16 = "NV97",
         components = listOf(
             Component(
                 componentName = "my_manifest",
@@ -132,5 +155,6 @@ class RealmeOtaDownloadSelectorTest {
 
     private companion object {
         private const val TWO_GIB = 2L * 1024L * 1024L * 1024L
+        private const val CN_NV_ID = "10010111"
     }
 }

@@ -38,7 +38,6 @@
     <string name="backend_error_no_download_url">realme-ota 未回傳下載連結</string>
     <string name="backend_error_http">HTTP %1$s：%2$s</string>
     <string name="backend_error_network">網路錯誤：%1$s</string>
-    <string name="backend_error_crypto">加解密錯誤：%1$s</string>
     <string name="backend_error_content">內容錯誤：%1$s</string>
     <string name="backend_error_invalid_firmware_size">下載連結返回了無效的全量包大小：%1$s</string>
     <string name="backend_error_download_link_unverified">無法驗證下載連結：%1$s</string>

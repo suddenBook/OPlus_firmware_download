@@ -8,9 +8,16 @@ import com.desmond.ofd.backend.danielspringer.DanielspringerClient
 import com.desmond.ofd.backend.danielspringer.DanielspringerSource
 import com.desmond.ofd.backend.danielspringer.ScrapeBreaker
 import com.desmond.ofd.backend.mirror.MirrorClient
+import com.desmond.ofd.backend.realmeota.RealmeOtaSource
+import com.desmond.ofd.backend.realmeota.data.Component
+import com.desmond.ofd.backend.realmeota.data.ComponentPacket
+import com.desmond.ofd.backend.realmeota.data.OtaResponseDto
+import com.desmond.ofd.backend.realmeota.network.OtaResult
 import com.desmond.ofd.backend.realmeota.network.RealmeOtaClient
 import com.desmond.ofd.device.Brand
 import com.desmond.ofd.device.DeviceSnapshot
+import com.desmond.ofd.firmware.FirmwareSource
+import com.desmond.ofd.firmware.FirmwareUrlProbe
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -36,12 +43,51 @@ class HomeViewModelCheckTest {
     private val danielspringerRequests = CopyOnWriteArrayList<Request>()
     private val mirrorRequests = CopyOnWriteArrayList<Request>()
 
+    /** Has no package for anybody. */
+    private var realmeOta = RealmeOtaSource(
+        RealmeOtaClient(client(realmeOtaRequests) { """{"responseCode":2004,"errMsg":"artifactV1Result is empty"}""" })::query,
+    )
+
     @Test fun oppo_is_asked_by_product_name_and_danielspringer_by_model_code() {
         check(FIND_X9_EU)
 
         assertEquals(setOf("CPH2797EEA"), realmeOtaRequests.map { it.header("model") }.toSet())
         assertEquals(setOf("component-otapc-eu.allawnos.com"), realmeOtaRequests.map { it.url.host }.toSet())
         assertEquals(setOf("CPH2797"), danielspringerRequests.map { it.url.queryParameter("model") }.toSet())
+    }
+
+    @Test fun a_build_from_oppo_keeps_all_that_its_download_is_checked_against() {
+        val link = "https://cdn.test/component-ota/firmware.zip?Expires=1798110000"
+        val packet = ComponentPacket(url = link, md5 = "ffb9ad1c98ba20dbdcd5ffc89470cf60", size = "8949830242")
+        val offer = OtaResponseDto(
+            versionName = "CPH2797_17.0.1.200(EX01)", realOtaVersion = "CPH2797_11.C.40_1400_202611051704",
+            securityPatch = "2026-11-01", nvId16 = "NV44",
+            components = listOf(Component(componentName = "my_manifest", componentPackets = packet)),
+        )
+        val cdn = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(206).message("")
+                .header("Content-Range", "bytes 0-0/8949830242").body("x".toResponseBody()).build()
+        }.build()
+
+        realmeOta = RealmeOtaSource({ OtaResult.Success(offer) }, FirmwareUrlProbe(cdn))
+        val state = check(FIND_X9_EU)
+
+        val expected = BackendOutcome.Success(
+            versionName = "CPH2797_17.0.1.200(EX01)", source = FirmwareSource.Direct(link), displayUrl = link,
+            sizeBytes = 8949830242L, md5 = "ffb9ad1c98ba20dbdcd5ffc89470cf60", securityPatch = "2026-11-01",
+            expiresAtEpochSeconds = 1798110000L, realOtaVersion = "CPH2797_11.C.40_1400_202611051704",
+        )
+        assertEquals(expected, (state as? HomeUiState.Result)?.realmeOta)
+    }
+
+    @Test fun a_phone_that_oppo_has_no_package_for_is_not_shown_an_http_error() {
+        val state = check(FIND_X9_EU)
+
+        assertEquals(
+            BackendOutcome.Failure(BackendMessage.Resource(R.string.backend_error_no_download_packet)),
+            (state as? HomeUiState.Result)?.realmeOta,
+        )
+        assertEquals(2, realmeOtaRequests.size)
     }
 
     @Test fun the_mirror_is_asked_by_model_code() {
@@ -64,9 +110,7 @@ class HomeViewModelCheckTest {
         val application = RuntimeEnvironment.getApplication()
         val viewModel = HomeViewModel(
             application,
-            realmeOtaClient = RealmeOtaClient(
-                client(realmeOtaRequests) { """{"responseCode":2004,"errMsg":"artifactV1Result is empty"}""" },
-            ),
+            realmeOtaSource = realmeOta,
             danielspringerSource = DanielspringerSource(
                 api = DanielspringerApi(client(danielspringerRequests) { """{"count":0,"releases":[]}""" }),
                 scraper = DanielspringerClient(OkHttpClient.Builder().addInterceptor { throw IOException("offline") }.build()),

@@ -1,15 +1,18 @@
 package com.desmond.ofd.backend.realmeota.network
 
+import com.desmond.ofd.backend.realmeota.RealmeOtaProblem
 import com.desmond.ofd.backend.realmeota.crypto.Aes
 import com.desmond.ofd.backend.realmeota.data.OtaResponseDto
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 /**
- * Validates the HTTP envelope `{responseCode, errMsg, body|resps}` and decrypts the inner payload.
+ * Reads the envelope `{responseCode, errMsg, body|resps}` that OPPO answers with, and decrypts the
+ * build in it.
  */
 class RealmeOtaDecoder(
     private val ruiVersion: Int,
@@ -21,19 +24,30 @@ class RealmeOtaDecoder(
         coerceInputValues = true
     }
 
-    /** Returns null if `responseCode == 200` (or absent), else returns the failure message. */
-    fun envelopeError(responseBody: String): EnvelopeError? {
-        val obj = runCatching { json.parseToJsonElement(responseBody).jsonObject }.getOrNull()
-            ?: return EnvelopeError(0, "Response is not valid JSON")
-        val code = obj["responseCode"]?.jsonPrimitive?.intOrNull ?: 200
-        if (code == 200) return null
-        val msg = obj["errMsg"]?.jsonPrimitive?.contentOrNull
-        return EnvelopeError(code, msg ?: "(no message)")
+    fun read(responseBody: String): OtaResult = try {
+        val envelope = json.parseToJsonElement(responseBody).jsonObject
+        when (val code = envelope["responseCode"]?.jsonPrimitive?.intOrNull ?: CODE_OK) {
+            CODE_OK -> {
+                val response = decrypt(envelope)
+                if (response.checkFailReason.isNullOrBlank()) OtaResult.Success(response)
+                else OtaResult.Failure(RealmeOtaProblem.Refused(code = null, text = response.checkFailReason))
+            }
+            CODE_NO_PACKAGE -> OtaResult.Failure(RealmeOtaProblem.NoPackage)
+            else -> OtaResult.Failure(RealmeOtaProblem.Refused(code, errorText(envelope)))
+        }
+    } catch (e: Exception) {
+        // The first line says what is wrong and where; the next ones quote the answer. The links in
+        // it are signed and must not end up in a report.
+        val detail = e.message?.lineSequence()?.first() ?: e.javaClass.simpleName
+        OtaResult.Failure(RealmeOtaProblem.UnexpectedAnswer(detail.replace(LINK, "<link>")))
     }
 
-    /** Decrypt + parse a successful response body. Throws on mismatched payload shape. */
-    fun decode(responseBody: String): OtaResponseDto {
-        val envelope = json.parseToJsonElement(responseBody).jsonObject
+    /** OPPO's words without the id of the request in front of them, or null when it gave none. */
+    private fun errorText(envelope: JsonObject): String? =
+        envelope["errMsg"]?.jsonPrimitive?.contentOrNull?.replace(TRACE_ID, "")?.takeIf { it.isNotBlank() }
+
+    /** Decrypts and parses the build. Throws when the answer does not have the expected form. */
+    private fun decrypt(envelope: JsonObject): OtaResponseDto {
         val respKey = if (ruiVersion == 1) "resps" else "body"
         val payload = envelope[respKey]?.jsonPrimitive?.contentOrNull
             ?: error("Response missing '$respKey' field or value is null")
@@ -55,6 +69,14 @@ class RealmeOtaDecoder(
 
         return json.decodeFromString(OtaResponseDto.serializer(), plain)
     }
-}
 
-data class EnvelopeError(val responseCode: Int, val errMsg: String)
+    private companion object {
+        const val CODE_OK = 200
+
+        /** OPPO's code for "artifactV1Result is empty". */
+        const val CODE_NO_PACKAGE = 2004
+
+        val TRACE_ID = Regex("""^\[traceId=\w*\]\s*""")
+        val LINK = Regex("""https?://\S+""")
+    }
+}

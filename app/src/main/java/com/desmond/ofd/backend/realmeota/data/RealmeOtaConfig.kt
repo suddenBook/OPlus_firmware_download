@@ -7,7 +7,6 @@ package com.desmond.ofd.backend.realmeota.data
  * - [urlsV1] — RUI 1 / req-version 1 (legacy AES-ECB) endpoints.
  * - [urlsV2Old] — RUI ≥ 2 / req-version 1 (legacy AES-CTR) endpoints.
  * - [ONEPLUS_URL] — special endpoint when `model in {OnePlus, oneplus, Oneplus}`.
- * - [ZERO_OTA_SUFFIX] — fallback suffix retried once if the first request is rejected.
  */
 object RealmeOtaConfig {
     data class ServerParams(
@@ -80,6 +79,5 @@ object RealmeOtaConfig {
     )
 
     const val ONEPLUS_URL = "https://otag.h2os.com/post/Query_Update"
-    const val ZERO_OTA_SUFFIX = "_0001_000000000001"
     val ONEPLUS_MODEL_TOKENS = setOf("OnePlus", "oneplus", "Oneplus")
 }

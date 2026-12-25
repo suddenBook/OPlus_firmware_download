@@ -126,12 +126,6 @@ object RealmeOtaRequest {
         val colorOSVersion =
             if (params.ruiVersion == 1) "ColorOS7"
             else "ColorOS${11 + params.ruiVersion - 2}"
-        val nvCarrier = params.nvIdentifier?.takeIf { it != "0" }
-            ?: when (params.region) {
-                Region.CN -> "10010111"
-                Region.EU -> "01000100"
-                else -> "00011011"
-            }
         val isRealme = if ("RMX" in params.model) "1" else "0"
         val otaPrefix = params.otaVersion.split("_").take(2).joinToString("_")
         val language = params.language ?: if (params.region == Region.CN) "zh-CN" else "en-EN"
@@ -143,7 +137,7 @@ object RealmeOtaRequest {
             ruiVersion = params.ruiVersion,
             androidVersion = androidVersion,
             colorOSVersion = colorOSVersion,
-            nvCarrier = nvCarrier,
+            nvCarrier = params.nvIdentifier,
             isRealme = isRealme,
             otaPrefix = otaPrefix,
             language = language,
@@ -197,7 +191,9 @@ object RealmeOtaRequest {
         "imei" to d.imei,
         "imei1" to d.imei1,
         "deviceId" to d.deviceId,
-        "mode" to "client_auto",
+        // A check that the user asked for. For `client_auto`, the updater's own background check, OPPO
+        // leaves out some builds.
+        "mode" to "manual",
         "channel" to "pc",
         // RUI 1 header version is "2"; RUI >= 2 legacy default is "1" (buildV2 overrides to "2").
         "version" to if (d.ruiVersion == 1) "2" else "1",

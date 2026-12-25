@@ -31,7 +31,10 @@ data class OtaResponseDto(
     val versionCode: Int? = null,
     val nvId16: String? = null,
     val aid: String? = null,
-)
+) {
+    /** The comparable name of the build, or OPPO's internal one if that is missing. */
+    val buildName: String? get() = versionName?.takeIf { it.isNotBlank() } ?: realOtaVersion
+}
 
 @Serializable
 data class Component(
@@ -43,7 +46,7 @@ data class Component(
 
 @Serializable
 data class ComponentPacket(
-    val url: String,
+    val url: String = "",
     val manualUrl: String? = null,
     val md5: String,
     val size: String,

@@ -23,8 +23,9 @@ This backend talks to OPPO's OTA endpoint. The app ports the request logic from
 - decrypt the response
 - read the download URL, size, and MD5 from the returned component packet
 
-If OPPO rejects the supplied OTA version, the app retries with the same
-zero-tail OTA version fallback used by `realme-ota`.
+The app first asks as the installed build and marks the check as started by the user. OPPO then follows its upgrade path for that build. A phone that already has the newest build gets no package that way (OPPO's code `2004`). Only then does the app ask once more, as the lowest version of the phone's own branch, such as `PLK110_11.C.00_0001_100000000000`. What OPPO offers to that version is usually the installed build, but it can be an older one. Every other answer is final, so a check asks OPPO at most twice, and an offered build whose link fails is reported instead of being replaced by an older one.
+
+OPPO's answer names the NV ID that its build is for, and the app offers the build only if that is the NV ID it asked with. If the phone has no NV ID, the app assumes the usual one for China, India, and the EU. For a phone sold elsewhere it then asks nothing; the same goes for a phone whose OTA version cannot be read.
 
 ### danielspringer.at
 
@@ -200,7 +201,8 @@ write and hash complete 100 MiB files to check fallback, refresh, and truncation
 Live checks are opt-in and require the normal Mirror build configuration:
 
 ```sh
-# Query all three backends and read the first, middle, and last 64 KiB of each package.
+# Query all three backends. Reads the first, middle, and last 64 KiB of the danielspringer and
+# Mirror packages, and checks the links to ColorOS 17 that OPPO's four servers offer to five phones.
 OFD_LIVE_SMOKE=1 ./gradlew :app:testDebugUnitTest --tests '*LiveBackendSmokeTest' --rerun-tasks
 
 # Download the entire current PLK110 package and verify its MD5 (several GB).
