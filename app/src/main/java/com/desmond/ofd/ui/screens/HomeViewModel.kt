@@ -1,27 +1,34 @@
 package com.desmond.ofd.ui.screens
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.net.Uri
-import androidx.annotation.StringRes
+import android.os.Build
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
-import androidx.lifecycle.viewmodel.CreationExtras
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import com.desmond.ofd.R
 import com.desmond.ofd.backend.BackendId
+import com.desmond.ofd.backend.VersionRelation
 import com.desmond.ofd.backend.danielspringer.DanielspringerLookup
 import com.desmond.ofd.backend.danielspringer.DanielspringerSource
-import com.desmond.ofd.backend.pickWinner
 import com.desmond.ofd.backend.realmeota.RealmeOtaLookup
-import com.desmond.ofd.backend.realmeota.RealmeOtaProblem
 import com.desmond.ofd.backend.realmeota.RealmeOtaSource
+import com.desmond.ofd.device.Brand
 import com.desmond.ofd.device.DeviceProps
 import com.desmond.ofd.device.DeviceSnapshot
-import com.desmond.ofd.device.SaleRegion
-import com.desmond.ofd.device.toDiagnostics
 import com.desmond.ofd.download.DownloadCoordinator
 import com.desmond.ofd.download.DownloadParams
+import com.desmond.ofd.download.DownloadState
+import com.desmond.ofd.download.isRunning
 import com.desmond.ofd.diag.BackendDiagnostics
 import com.desmond.ofd.diag.CheckDiagnostics
 import com.desmond.ofd.diag.DeviceDiagnostics
@@ -32,54 +39,35 @@ import com.desmond.ofd.firmware.FirmwareSource
 import com.desmond.ofd.firmware.FirmwareUrlProbe
 import com.desmond.ofd.firmware.FirmwareUrlProbeResult
 import com.desmond.ofd.firmware.LinkProblem
-import com.desmond.ofd.firmware.formatFirmwareBytes
-import com.desmond.ofd.firmware.technicalDetail
+import com.desmond.ofd.firmware.md5OrNull
+import com.desmond.ofd.firmware.parseFirmwareUrlExpiresEpochSeconds
 import com.desmond.ofd.http.RequestTrouble
-import com.desmond.ofd.http.technicalDetail
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-
-sealed interface BackendMessage {
-    data class Resource(
-        @param:StringRes val resId: Int,
-        val args: List<String> = emptyList(),
-    ) : BackendMessage
-    data class Raw(val value: String) : BackendMessage
-}
-
-sealed interface BackendOutcome {
-    data class Success(
-        /** Comparable display version, e.g. `PLK110_16.0.7.206(CN01)` (numeric, dotted). */
-        val versionName: String,
-        /** Durable handle used to (re)mint a download link — see [FirmwareSource]. */
-        val source: FirmwareSource,
-        /**
-         * The link as resolved during the check, for display only. Pre-signed and short-lived, so
-         * it must never be what the downloader uses.
-         */
-        val displayUrl: String,
-        val sizeBytes: Long,
-        val md5: String?,
-        val securityPatch: String? = null,
-        val expiresAtEpochSeconds: Long? = null,
-        /**
-         * Optional internal OPPO OTA version like `PLK110_11.A.63_0630_202605061316` —
-         * carries the build timestamp but contains letters so it's NOT comparable. Used
-         * for build-date extraction and display only.
-         */
-        val realOtaVersion: String? = null,
-    ) : BackendOutcome
-    data class Failure(val message: BackendMessage) : BackendOutcome
-}
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 /** Result of asking the ViewModel to begin a download. */
 sealed interface DownloadStart {
@@ -88,6 +76,24 @@ sealed interface DownloadStart {
     data class Failed(val reason: String) : DownloadStart
 }
 
+/** What became of the last tap on Copy URL. */
+sealed interface LinkCopy {
+    data object None : LinkCopy
+    data object Working : LinkCopy
+
+    /**
+     * The link is on the clipboard. It works until [expiresAt] on the clock of
+     * [SystemClock.elapsedRealtime], or for good if that is null.
+     */
+    data class Copied(val expiresAt: Long?) : LinkCopy
+    data class Failed(val problem: LinkProblem) : LinkCopy
+}
+
+/**
+ * The build that the user is choosing a place for, with the check that it came from, so that a
+ * later failure report is complete.
+ */
+@Serializable
 internal data class PendingDownload(
     val outcome: BackendOutcome.Success,
     val displayName: String,
@@ -101,62 +107,136 @@ sealed interface HomeUiState {
         val marketingName: String,
         /** Device facts captured at check time, for the diagnostics report. */
         val device: DeviceDiagnostics,
+        /** When the sources had answered, in milliseconds since 1970. */
+        val checkedAt: Long,
         val realmeOta: BackendOutcome,
         val danielspringer: BackendOutcome,
         /** The source that won the version comparison; null when nothing succeeded. */
         val winner: BackendId?,
         val winnerOutcome: BackendOutcome.Success?,
+        /** How the winner's build compares with the installed one; null without a winner. */
+        val relation: VersionRelation?,
+        /**
+         * A build that a source has named but cannot deliver, if it is newer than what the user has or
+         * can have. Without a word about it the phone would pass for up to date.
+         */
+        val outOfReach: String?,
     ) : HomeUiState {
+        /** The build that the user can download. Going back to an older one is not on offer. */
+        val offer: BackendOutcome.Success? get() = winnerOutcome.takeIf { relation != VersionRelation.OLDER }
+
+        /** Every source has left open whether there is firmware to download, so the check itself has failed. */
+        val isInconclusive: Boolean
+            get() = outcomes().all { (_, outcome) -> outcome is BackendOutcome.Failure && outcome.reason.leavesOpen }
+
+        /** A source has left open what it has, so there can be newer firmware than the user gets to see. */
+        val isIncomplete: Boolean
+            get() = outcomes().any { (_, outcome) ->
+                outcome is BackendOutcome.Failure && outcome.reason.leavesOpen && outcome.offeredVersion == null
+            }
+
         /** Backends in display order, paired with their outcome. */
         fun outcomes(): List<Pair<BackendId, BackendOutcome>> = listOf(
             BackendId.REALME_OTA to realmeOta,
             BackendId.DANIELSPRINGER to danielspringer,
         )
     }
-    data class Error(val message: String) : HomeUiState
+
+    /** Made by a company that the app does not support, so no source was asked. */
+    data object UnsupportedDevice : HomeUiState
 }
 
-
-class HomeViewModel(
+class HomeViewModel internal constructor(
     application: Application,
+    private val savedState: SavedStateHandle,
     private val realmeOtaSource: RealmeOtaSource = RealmeOtaSource(),
     private val danielspringerSource: DanielspringerSource = DanielspringerSource(),
     private val getSnapshot: () -> DeviceSnapshot = { DeviceProps.snapshot(useShellFallback = true) },
     private val enqueueDownload: (Application, DownloadParams) -> String? = { app, params ->
         DownloadCoordinator.get(app).start(params)
     },
+    private val sourceTimeLimit: Duration = SOURCE_TIME_LIMIT,
+    /** Changes some time after the last activity is gone, so that a rotation does not count as leaving. */
+    private val appIsVisible: Flow<Boolean> = ProcessLifecycleOwner.get().lifecycle.currentStateFlow
+        .map { it.isAtLeast(Lifecycle.State.STARTED) },
+    private val downloads: () -> StateFlow<Map<String, DownloadCoordinator.DownloadJob>> = {
+        DownloadCoordinator.get(application).jobs
+    },
+    private val linkProbe: FirmwareUrlProbe = FirmwareUrlProbe(),
 ) : AndroidViewModel(application) {
 
     private val _state = MutableStateFlow<HomeUiState>(HomeUiState.Idle)
     val state: StateFlow<HomeUiState> = _state.asStateFlow()
-    private val firmwareUrlProbe = FirmwareUrlProbe()
-    // The document picker can recreate the activity. Keep its selection with the ViewModel,
-    // including the check that produced it, so the result and its diagnostics stay together.
-    internal var pendingDownload: PendingDownload? = null
+    private val _linkCopy = MutableStateFlow<LinkCopy>(LinkCopy.None)
+    val linkCopy: StateFlow<LinkCopy> = _linkCopy.asStateFlow()
+
+    /** The file picker is another app. Android can end this one while it is open, so the choice is saved. */
+    internal var pendingDownload: PendingDownload?
+        get() = savedState.get<String>(PENDING_DOWNLOAD)
+            ?.let { runCatching { JSON.decodeFromString<PendingDownload>(it) }.getOrNull() }
+        private set(value) {
+            savedState[PENDING_DOWNLOAD] = value?.let { JSON.encodeToString(it) }
+        }
+
+    /** A second tap on Download must not open a second picker. */
+    private var isPickerOpen = false
 
     /**
      * Tracks the in-flight check coroutine so [reset] can cancel it before it overwrites the
      * freshly-cleared state with a stale Result.
      */
     private var checkJob: Job? = null
+    private var copyJob: Job? = null
 
     fun checkAuto() {
-        checkJob?.cancel()
+        reset()
         checkJob = viewModelScope.launch {
             _state.value = HomeUiState.Loading
-            val snapshot = readAutoSnapshot()
-                ?: return@launch fail(R.string.error_read_device_properties)
-            // Without the phone's region any result could be another region's build.
-            val region = snapshot.saleRegion
-                ?: return@launch fail(R.string.error_read_device_properties)
-            runCheck(snapshot, region)
+            _state.value = withNetworkAccess(troublesOf = HomeUiState::troubles, work = ::runCheck)
         }
     }
 
+    /** Gives up the running check, and forgets the result of the last one with all that belongs to it. */
     fun reset() {
         checkJob?.cancel()
         checkJob = null
+        copyJob?.cancel()
+        _linkCopy.value = LinkCopy.None
         _state.value = HomeUiState.Idle
+    }
+
+    /** Notes what the file picker is about to be opened for. False if one is open already. */
+    internal fun beginPicking(choice: PendingDownload): Boolean {
+        if (isPickerOpen) return false
+        isPickerOpen = true
+        pendingDownload = choice
+        return true
+    }
+
+    /** What the file picker was opened for, or null if that is no longer known. */
+    internal fun endPicking(): PendingDownload? {
+        isPickerOpen = false
+        return pendingDownload.also { pendingDownload = null }
+    }
+
+    /**
+     * Whether the build is being downloaded already. The coordinator refuses to load it twice, but
+     * by then the user would have chosen a place for nothing.
+     */
+    internal fun isBeingDownloaded(choice: PendingDownload): Boolean = downloads().value.values.any { job ->
+        val running = when (val state = job.state) {
+            is DownloadState.Active -> state.params
+            is DownloadState.Paused -> state.params
+            is DownloadState.Verifying -> state.params
+            else -> return@any false
+        }
+        val md5 = md5OrNull(choice.outcome.md5)
+        val other = md5OrNull(running.expectedMd5)
+        when {
+            md5 != null && other != null -> md5 == other
+            running.sourceUrl == sourceUrlOf(choice.outcome.source) -> true
+            else -> choice.displayName == running.displayName && choice.outcome.sizeBytes == running.expectedSize
+        }
     }
 
     /**
@@ -180,7 +260,9 @@ class HomeViewModel(
             diagnostics = check?.let { captured ->
                 DownloadDiagnostics(
                     check = captured,
-                    sourceLabel = listOfNotNull(captured.winner, hostOf(outcome.displayUrl)).joinToString(" / "),
+                    sourceLabel = listOfNotNull(
+                        captured.winner, hostOf(shareableLink(outcome.source, outcome.displayUrl)),
+                    ).joinToString(" / "),
                     expectedSize = outcome.sizeBytes,
                     expectedMd5 = outcome.md5,
                     targetLabel = redactSafUri(targetUri.toString()),
@@ -197,22 +279,50 @@ class HomeViewModel(
     }
 
     /**
-     * Mint a link the user can paste into a browser or download manager.
+     * Mint a link the user can paste into a browser or download manager, and put it on the clipboard.
      *
      * Always resolved fresh. By the time someone presses Copy the check-time link is usually
      * minutes old, and handing out an expired URL reads as a broken app rather than an expired
      * link — especially now that the Download button mints its own and keeps working.
-     *
-     * Returns null when no shareable link could be produced.
      */
-    suspend fun resolveShareableUrl(outcome: BackendOutcome.Success): String? {
-        val url = sourceUrlOf(outcome.source)
-        // A gate URL is useless outside the app (it needs the anti-leech header), so resolve it
-        // through to the CDN link that anything else can actually fetch.
-        return when (val probe = firmwareUrlProbe.probe(url, outcome.sizeBytes, expectedMd5 = outcome.md5)) {
-            is FirmwareUrlProbeResult.Success -> probe.resolvedUrl
-            is FirmwareUrlProbeResult.Failure -> null
+    fun copyLink(outcome: BackendOutcome.Success) {
+        if (_linkCopy.value == LinkCopy.Working) return
+        _linkCopy.value = LinkCopy.Working
+        copyJob = viewModelScope.launch {
+            val probed = withNetworkAccess(
+                troublesOf = { listOfNotNull((it as? FirmwareUrlProbeResult.Failure)?.problem?.trouble) },
+                work = { linkProbe.probe(sourceUrlOf(outcome.source), outcome.sizeBytes, expectedMd5 = outcome.md5) },
+            )
+            _linkCopy.value = when (probed) {
+                is FirmwareUrlProbeResult.Success -> {
+                    val link = shareableLink(outcome.source, probed.resolvedUrl)
+                    val app = getApplication<Application>()
+                    app.getSystemService(ClipboardManager::class.java)
+                        .setPrimaryClip(ClipData.newPlainText(app.getString(R.string.download_url), link))
+                    LinkCopy.Copied(expiryOf(link, probed.serverTime))
+                }
+                is FirmwareUrlProbeResult.Failure -> LinkCopy.Failed(probed.problem)
+            }
         }
+    }
+
+    /**
+     * The link that can leave the app. A gate URL is useless outside of it (it needs the anti-leech
+     * header), so that is the CDN link it was [resolved] to. A direct link stays as it is: where it
+     * redirects to can contain the phone's address, as with Google's servers. Only the backup CDN,
+     * which has the same path, takes its place.
+     */
+    private fun shareableLink(source: FirmwareSource, resolved: String): String = when (source) {
+        is FirmwareSource.Gate -> resolved
+        is FirmwareSource.Direct ->
+            if (source.url.toHttpUrlOrNull()?.encodedPath == resolved.toHttpUrlOrNull()?.encodedPath) resolved else source.url
+    }
+
+    /** When the link ends. The date of the phone can be wrong, so the time left is taken from the server's clock. */
+    private fun expiryOf(link: String, serverTime: Long?): Long? {
+        val end = parseFirmwareUrlExpiresEpochSeconds(link) ?: return null
+        val now = serverTime ?: (System.currentTimeMillis() / 1000)
+        return SystemClock.elapsedRealtime() + (end - now) * 1000
     }
 
     /**
@@ -226,6 +336,7 @@ class HomeViewModel(
 
     /** Everything a bug report needs about this check. */
     fun checkDiagnostics(state: HomeUiState.Result): CheckDiagnostics = CheckDiagnostics(
+        checkedAt = state.checkedAt,
         device = state.device,
         backends = state.outcomes().map { (id, outcome) ->
             BackendDiagnostics(
@@ -235,12 +346,14 @@ class HomeViewModel(
                     is BackendOutcome.Failure -> BackendDiagnostics.Status.FAIL
                 },
                 detail = when (outcome) {
-                    is BackendOutcome.Success -> outcome.versionName
-                    is BackendOutcome.Failure -> backendMessageText(outcome.message)
+                    is BackendOutcome.Success ->
+                        "${outcome.versionName}, ${outcome.sizeBytes} bytes, md5 ${outcome.md5 ?: "-"}"
+                    is BackendOutcome.Failure -> outcome.technicalDetail()
                 },
             )
         },
         winner = state.winner?.let(::backendLabel),
+        relation = state.relation?.name,
     )
 
     private fun backendLabel(id: BackendId): String = getApplication<Application>().getString(
@@ -250,74 +363,66 @@ class HomeViewModel(
         },
     )
 
-    private fun backendMessageText(message: BackendMessage): String = when (message) {
-        is BackendMessage.Raw -> message.value
-        is BackendMessage.Resource -> getApplication<Application>()
-            .getString(message.resId, *message.args.toTypedArray())
-    }
+    /**
+     * Android 15 and later take the network away from an app soon after it has left the screen, unless
+     * a download keeps it in the foreground state. Then [work] could only fail, so it is stopped, and
+     * begins again when the user returns.
+     *
+     * In battery saver Android cuts the connections at once, and the app learns only a moment later
+     * that it is not visible any more. So a result with [troublesOf] that kind is held back until then.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun <T : Any> withNetworkAccess(troublesOf: (T) -> List<RequestTrouble>, work: suspend () -> T): T =
+        combine(appIsVisible, downloads()) { visible, jobs -> visible || jobs.values.any { it.state.isRunning } }
+            .distinctUntilChanged()
+            .mapLatest { hasNetwork ->
+                if (!hasNetwork) return@mapLatest null
+                val result = work()
+                val isCutOff = troublesOf(result).any { it == RequestTrouble.Offline || it is RequestTrouble.Connection }
+                if (isCutOff) delay(LEAVING_NOTICE_MS)
+                result
+            }
+            .filterNotNull()
+            .first()
 
-    private suspend fun runCheck(snapshot: DeviceSnapshot, region: SaleRegion) {
-        // Both branches are wrapped: they run as siblings under one coroutineScope, so an uncaught
-        // throw in one of them would cancel the other, leave the UI stuck on Loading, and escape
-        // viewModelScope into a crash.
+    private suspend fun runCheck(): HomeUiState {
+        val snapshot = readAutoSnapshot()
+        if (snapshot.brand == Brand.Other && snapshot.otaVersion.isNullOrBlank()) return HomeUiState.UnsupportedDevice
         val (realme, springer) = coroutineScope {
-            val realmeDeferred = async { guarded { realmeOtaOutcome(snapshot) } }
-            val springerDeferred = async { guarded { danielspringerOutcome(snapshot.modelCode, region) } }
+            val realmeDeferred = async { answerOf { realmeOtaOutcome(snapshot) } }
+            val springerDeferred = async { answerOf { danielspringerOutcome(snapshot) } }
             realmeDeferred.await() to springerDeferred.await()
         }
-        val byBackend = mapOf(
-            BackendId.REALME_OTA to realme,
-            BackendId.DANIELSPRINGER to springer,
-        )
-        val winner = pickWinner(
-            byBackend.mapNotNull { (id, outcome) ->
-                (outcome as? BackendOutcome.Success)?.let { id to it.versionName }
-            },
-        )
-        _state.value = HomeUiState.Result(
-            marketingName = snapshot.marketName ?: snapshot.productName,
-            device = snapshot.toDiagnostics(),
-            realmeOta = realme,
-            danielspringer = springer,
-            winner = winner,
-            winnerOutcome = winner?.let { byBackend[it] as? BackendOutcome.Success },
-        )
+        return checkResult(snapshot, System.currentTimeMillis(), realme, springer)
     }
 
-    /** Run one backend, turning any escape into a failure row rather than a dead check. */
-    private suspend fun guarded(block: suspend () -> BackendOutcome): BackendOutcome =
-        try {
-            block()
-        } catch (e: CancellationException) {
-            throw e
+    /**
+     * What one source has, or why it has nothing. Whatever goes wrong becomes the reason in its row,
+     * because an exception would also end the question to the other source, or even the app.
+     *
+     * The source does its work outside of the check. Some of it cannot be interrupted, such as
+     * reading an answer that stops in the middle, and nobody should have to wait for that.
+     */
+    private suspend fun answerOf(ask: suspend () -> BackendOutcome): BackendOutcome {
+        val answer = viewModelScope.async { ask() }
+        return try {
+            withTimeoutOrNull(sourceTimeLimit) { answer.await() } ?: BackendOutcome.Failure(FailureReason.TookTooLong)
         } catch (t: Throwable) {
-            BackendOutcome.Failure(
-                BackendMessage.Raw(
-                    t.message ?: t::class.simpleName
-                        ?: getApplication<Application>().getString(R.string.backend_error_unknown),
-                ),
-            )
+            // Goes on only if the check was not cancelled. A source can run into a cancellation of its own.
+            currentCoroutineContext().ensureActive()
+            BackendOutcome.Failure(FailureReason.Unexpected("${t::class.simpleName}: ${t.message}"))
+        } finally {
+            answer.cancel()
         }
-
-    private suspend fun readAutoSnapshot(): DeviceSnapshot? {
-        var last: DeviceSnapshot? = null
-        repeat(AUTO_SNAPSHOT_ATTEMPTS) { attempt ->
-            val snapshot = withContext(Dispatchers.IO) {
-                runCatching { getSnapshot() }.getOrNull()
-            }
-            if (snapshot != null) {
-                last = snapshot
-                if (!snapshot.otaVersion.isNullOrBlank()) return snapshot
-            }
-            if (attempt < AUTO_SNAPSHOT_ATTEMPTS - 1) {
-                delay(AUTO_SNAPSHOT_RETRY_DELAY_MS * (attempt + 1))
-            }
-        }
-        return last
     }
 
-    private fun fail(@StringRes messageResId: Int) {
-        _state.value = HomeUiState.Error(getApplication<Application>().getString(messageResId))
+    private suspend fun readAutoSnapshot(): DeviceSnapshot {
+        repeat(AUTO_SNAPSHOT_ATTEMPTS - 1) { attempt ->
+            val snapshot = withContext(Dispatchers.IO) { getSnapshot() }
+            if (!snapshot.otaVersion.isNullOrBlank()) return snapshot
+            delay(AUTO_SNAPSHOT_RETRY_DELAY_MS * (attempt + 1))
+        }
+        return withContext(Dispatchers.IO) { getSnapshot() }
     }
 
     private suspend fun realmeOtaOutcome(snapshot: DeviceSnapshot): BackendOutcome =
@@ -332,89 +437,50 @@ class HomeViewModel(
                 securityPatch = lookup.securityPatch,
                 expiresAtEpochSeconds = lookup.expiresAtEpochSeconds,
             )
-            is RealmeOtaLookup.Failed -> BackendOutcome.Failure(realmeOtaMessage(lookup))
+            is RealmeOtaLookup.Failed ->
+                BackendOutcome.Failure(FailureReason.RealmeOta(lookup.problem), lookup.offeredVersion)
         }
 
-    private fun realmeOtaMessage(failed: RealmeOtaLookup.Failed): BackendMessage {
-        fun text(@StringRes resId: Int): String = getApplication<Application>().getString(resId)
-        return when (val problem = failed.problem) {
-            RealmeOtaProblem.OtaVersionUnreadable, RealmeOtaProblem.RegionUnreadable ->
-                backendMessage(R.string.error_read_device_properties)
-            is RealmeOtaProblem.Request -> when (val trouble = problem.trouble) {
-                is RequestTrouble.Http -> backendMessage(
-                    R.string.backend_error_http,
-                    trouble.code.toString(),
-                    text(R.string.backend_error_source_unavailable),
-                )
-                else -> backendMessage(R.string.backend_error_network, trouble.technicalDetail())
-            }
-            RealmeOtaProblem.NoPackage, is RealmeOtaProblem.OtherRegion ->
-                backendMessage(R.string.backend_error_no_download_packet)
-            is RealmeOtaProblem.Refused -> backendMessage(
-                R.string.backend_error_content,
-                listOfNotNull(problem.code, problem.text ?: text(R.string.backend_error_no_message)).joinToString(": "),
+    private suspend fun danielspringerOutcome(snapshot: DeviceSnapshot): BackendOutcome {
+        val model = snapshot.modelCode
+        if (model.isBlank() || model == Build.UNKNOWN) return BackendOutcome.Failure(FailureReason.ModelUnreadable)
+        return when (val lookup = danielspringerSource.latest(model, snapshot.saleRegion)) {
+            is DanielspringerLookup.Found -> BackendOutcome.Success(
+                versionName = lookup.versionName,
+                realOtaVersion = lookup.realOtaVersion,
+                source = lookup.source,
+                displayUrl = lookup.displayUrl,
+                sizeBytes = lookup.sizeBytes,
+                md5 = lookup.md5,
+                securityPatch = lookup.securityPatch,
+                expiresAtEpochSeconds = lookup.expiresAtEpochSeconds,
             )
-            is RealmeOtaProblem.UnexpectedAnswer -> backendMessage(R.string.backend_error_content, problem.detail)
-            RealmeOtaProblem.RegionUnconfirmed -> backendMessage(R.string.backend_error_content, "nvId16: -")
-            RealmeOtaProblem.AttestationRequired -> backendMessage(R.string.backend_error_gka_required)
-            RealmeOtaProblem.NoLink -> backendMessage(R.string.backend_error_no_download_url)
-            is RealmeOtaProblem.Link -> when (val link = problem.problem) {
-                is LinkProblem.AntiLeech -> backendMessage(R.string.backend_error_antileech_rejected, link.code)
-                is LinkProblem.WrongSize -> backendMessage(
-                    R.string.backend_error_invalid_firmware_size,
-                    formatFirmwareBytes(link.observed),
-                )
-                else -> backendMessage(
-                    R.string.backend_error_download_link_unverified,
-                    listOfNotNull(failed.offeredVersion, link.technicalDetail()).joinToString(": "),
-                )
-            }
+            is DanielspringerLookup.Failed -> BackendOutcome.Failure(
+                FailureReason.Danielspringer(lookup),
+                (lookup as? DanielspringerLookup.LinkUnverified)?.offeredVersion,
+            )
         }
     }
 
-    private suspend fun danielspringerOutcome(modelCode: String, region: SaleRegion): BackendOutcome =
-        when (val found = danielspringerSource.latest(modelCode, region)) {
-            is DanielspringerLookup.Found -> BackendOutcome.Success(
-                versionName = found.versionName,
-                realOtaVersion = found.realOtaVersion,
-                source = found.source,
-                displayUrl = found.displayUrl,
-                sizeBytes = found.sizeBytes,
-                md5 = found.md5,
-                securityPatch = found.securityPatch,
-                expiresAtEpochSeconds = found.expiresAtEpochSeconds,
-            )
-            is DanielspringerLookup.Failed -> BackendOutcome.Failure(
-                when (found) {
-                    DanielspringerLookup.RegionUnreadable -> backendMessage(R.string.error_read_device_properties)
-                    DanielspringerLookup.ModelNotListed -> backendMessage(R.string.backend_error_model_not_in_catalog)
-                    is DanielspringerLookup.OtherRegionsOnly -> BackendMessage.Raw(
-                        "$modelCode is in the danielspringer catalog for ${found.regions.joinToString { it.code }}, " +
-                            "but not for ${region.code}",
-                    )
-                    is DanielspringerLookup.RequestFailed ->
-                        backendMessage(R.string.backend_error_network, found.trouble.technicalDetail())
-                    is DanielspringerLookup.UnreadableAnswer ->
-                        backendMessage(R.string.backend_error_content, found.detail)
-                    is DanielspringerLookup.LinkUnverified ->
-                        backendMessage(R.string.backend_error_download_link_unverified, found.problem.technicalDetail())
-                },
-            )
-        }
-
     companion object {
+        private const val PENDING_DOWNLOAD = "pendingDownload"
+        private val JSON = Json { encodeDefaults = true }
+
+        /** Longer than the 700 ms after which the process counts as not visible. */
+        private const val LEAVING_NOTICE_MS = 1_000L
+
         private const val AUTO_SNAPSHOT_ATTEMPTS = 3
         private const val AUTO_SNAPSHOT_RETRY_DELAY_MS = 150L
 
-        private fun backendMessage(@StringRes resId: Int, vararg args: String): BackendMessage =
-            BackendMessage.Resource(resId, args.toList())
+        /**
+         * How long the other source's answer is held back at most. Long enough for a slow connection,
+         * and for a request that gets no answer to show as such.
+         */
+        private val SOURCE_TIME_LIMIT = 30.seconds
 
-        val Factory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
-            @Suppress("UNCHECKED_CAST")
-            override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
-                val app = extras[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY]
-                    ?: error("HomeViewModel requires Application")
-                return HomeViewModel(app) as T
+        val Factory: ViewModelProvider.Factory = viewModelFactory {
+            initializer {
+                HomeViewModel(checkNotNull(this[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY]), createSavedStateHandle())
             }
         }
     }

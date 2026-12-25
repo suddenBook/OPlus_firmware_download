@@ -9,6 +9,8 @@ class DiagnosticsTest {
     private val device = DeviceDiagnostics(
         model = "PLK110",
         marketName = "OnePlus 15",
+        regionMark = "CN",
+        regionType = "CN_all",
         firmwareVersion = "PLK110_16.0.9.400(CN01)",
         otaBuild = "PLK110_11.A.68_0680_202606250030",
         colorOsVersion = "V16.1.0",
@@ -22,6 +24,7 @@ class DiagnosticsTest {
     private val check = CheckDiagnostics(
         appVersion = "1.6.0",
         appVersionCode = 11,
+        checkedAt = 1798129915123L,
         device = device,
         backends = listOf(
             BackendDiagnostics("realme-ota", BackendDiagnostics.Status.FAIL, "HTTP 2004: Result is empty"),
@@ -56,7 +59,41 @@ class DiagnosticsTest {
         assertTrue(check.copy(winner = null).render().contains("winner: none"))
     }
 
+    @Test fun a_report_names_everything_that_decided_what_the_sources_were_asked_for() {
+        val europe = device.copy(
+            model = "CPH2797EEA", modelCode = "CPH2797", firmwareVersion = "CPH2797_17.0.0.100(EX01)",
+            region = "EU", regionMark = "EUEX", regionType = "EUEX_all", nvId = "01000100",
+        )
+        for (report in listOf(
+            check.copy(device = europe).render(),
+            downloadDiagnostics().copy(check = check.copy(device = europe)).render("HTTP 403"),
+        )) {
+            for (fact in listOf(
+                "2026-12-24T16:31:55Z", "CPH2797EEA", "Model code   CPH2797\n", "CPH2797_17.0.0.100(EX01)",
+                "EU ", "mark EUEX,", "type EUEX_all", "01000100",
+            )) assertTrue("$fact is missing in\n$report", fact in report)
+        }
+    }
+
+    @Test fun a_region_that_cannot_be_read_is_visible_in_the_report() {
+        val unreadable = device.copy(region = "-", regionMark = null, regionType = null, nvId = null)
+        val report = check.copy(device = unreadable).render()
+        assertTrue(report, "Region       -  (mark -, type -)" in report)
+        assertTrue(report, "NV id        -" in report)
+    }
+
     // ---- redaction ----
+
+    @Test fun signed_links_are_cut_down_to_their_host() {
+        val signed = "https://gauss-compota-c-cn.allawnfs.com/component-ota/26/11/25/a.zip?Expires=1&Signature=c2VjcmV0"
+        for (report in listOf(
+            downloadDiagnostics().render("unexpected end of stream on $signed"),
+            check.copy(backends = listOf(BackendDiagnostics("realme-ota", BackendDiagnostics.Status.FAIL, "see $signed)"))).render(),
+        )) {
+            assertTrue(report, "https://gauss-compota-c-cn.allawnfs.com/" in report)
+            for (secret in listOf("component-ota/26", "Expires", "Signature", "c2VjcmV0")) assertTrue(report, secret !in report)
+        }
+    }
 
     @Test fun the_phones_own_address_never_appears_in_a_report() {
         val timeout = "SocketTimeoutException: failed to connect to component-ota-eu.allawnos.com/203.0.113.7 (port 443) " +

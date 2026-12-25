@@ -81,6 +81,19 @@ class RealmeOtaDownloadSelectorTest {
         )
     }
 
+    @Test fun rejects_a_package_without_a_version_name() {
+        val response = otaResponse(
+            manualUrl = null,
+            autoUrl = "https://component-ota-cn.allawntech.com/downloadCheck?tr=auto",
+            size = TWO_GIB.toString(),
+        ).copy(versionName = " ", realOtaVersion = null)
+
+        assertEquals(
+            RealmeOtaDownloadSelection.Failure(RealmeOtaProblem.UnexpectedAnswer("no version name")),
+            RealmeOtaDownloadSelector.select(response, CN_NV_ID),
+        )
+    }
+
     @Test fun rejects_missing_download_url() {
         val response = otaResponse(
             manualUrl = "",

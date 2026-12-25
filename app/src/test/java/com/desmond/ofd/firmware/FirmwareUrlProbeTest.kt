@@ -155,6 +155,16 @@ class FirmwareUrlProbeTest {
         assertEquals(FIRMWARE_USER_AGENT, userAgent)
     }
 
+    @Test fun tells_what_time_it_is_for_the_server() = runBlocking {
+        for ((date, time) in listOf("Thu, 24 Dec 2026 10:11:50 GMT" to 1798107110L, "soon" to null)) {
+            val client = clientReturning {
+                response(it, 206, headers = mapOf("Content-Range" to "bytes 0-0/$TWO_GIB", "Date" to date, "Age" to "1320865"))
+            }
+            val result = FirmwareUrlProbe(client).probe("https://example.com/firmware.zip")
+            assertEquals(time, (result as FirmwareUrlProbeResult.Success).serverTime)
+        }
+    }
+
     @Test fun reads_the_checksum_header_of_every_region_and_only_a_real_checksum() = runBlocking {
         suspend fun probe(header: String, value: String, expectedMd5: String? = null) = FirmwareUrlProbe(
             clientReturning { response(it, 206, headers = mapOf("Content-Range" to "bytes 0-0/$TWO_GIB", header to value)) },

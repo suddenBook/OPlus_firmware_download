@@ -15,14 +15,15 @@ import java.io.File
 @Config(sdk = [33])
 class MainActivityTest {
 
-    @Test fun deletes_the_random_id_that_older_versions_stored() {
+    @Test fun deletes_what_older_versions_stored_and_nothing_reads_any_more() {
         val app = RuntimeEnvironment.getApplication()
-        assertTrue(app.getSharedPreferences("ofd_mirror", Context.MODE_PRIVATE).edit().putString("id", "4f8a1c92").commit())
-        val stored = File(app.dataDir, "shared_prefs/ofd_mirror.xml")
-        assertTrue(stored.exists())
+        val stored = listOf("ofd_mirror", "ofd_danielspringer").map { name ->
+            assertTrue(app.getSharedPreferences(name, Context.MODE_PRIVATE).edit().putString("id", "4f8a1c92").commit())
+            File(app.dataDir, "shared_prefs/$name.xml").also { assertTrue(it.exists()) }
+        }
 
         Robolectric.buildActivity(MainActivity::class.java).create()
 
-        assertFalse(stored.exists())
+        for (file in stored) assertFalse(file.name, file.exists())
     }
 }

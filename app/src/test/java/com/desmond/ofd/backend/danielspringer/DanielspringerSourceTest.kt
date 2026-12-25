@@ -31,13 +31,13 @@ class DanielspringerSourceTest {
 
     @Test fun verifies_the_cdn_size_against_the_catalog() = runBlocking {
         val result = source(cdnSize = SIZE + 1, cdnMd5 = MD5).latest("PLK110", SaleRegion.CHINA)
-        assertEquals(DanielspringerLookup.LinkUnverified(LinkProblem.WrongSize(SIZE + 1, SIZE)), result)
+        assertEquals(DanielspringerLookup.LinkUnverified(LinkProblem.WrongSize(SIZE + 1, SIZE), VERSION), result)
     }
 
     @Test fun rejects_a_cdn_checksum_that_disagrees_with_the_catalog() = runBlocking {
         val result = source(cdnSize = SIZE, cdnMd5 = "00000000000000000000000000000000")
             .latest("PLK110", SaleRegion.CHINA)
-        assertEquals(DanielspringerLookup.LinkUnverified(LinkProblem.ChecksumMismatch), result)
+        assertEquals(DanielspringerLookup.LinkUnverified(LinkProblem.ChecksumMismatch, VERSION), result)
     }
 
     @Test fun an_entry_without_size_and_md5_is_offered_with_the_facts_the_cdn_gives() = runBlocking {
@@ -103,9 +103,10 @@ class DanielspringerSourceTest {
 
     private companion object {
         const val SIZE = 9146672362L
+        const val VERSION = "PLK110_16.0.10.500(CN01)"
         const val MD5 = "2cbe1af4dece932fff62c81f5e6dbb68"
         const val SIGNED_LINK = "https://gauss-compota-c-cn.allawnfs.com/component-ota/file.zip?Expires=1999999999"
-        const val PLK110 = """{"model":"PLK110","region":"CN","version":"PLK110_16.0.10.500(CN01)",
+        const val PLK110 = """{"model":"PLK110","region":"CN","version":"$VERSION",
             "ota_version":"PLK110_11.A.72_0720_202607301131","security_patch":"2026-08-01",
             "source_url":"https://example.org/file.zip","size":$SIZE,"md5":"$MD5"}"""
     }

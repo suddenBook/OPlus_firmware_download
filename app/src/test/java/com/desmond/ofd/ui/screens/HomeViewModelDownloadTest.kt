@@ -1,6 +1,7 @@
 package com.desmond.ofd.ui.screens
 
 import android.net.Uri
+import androidx.lifecycle.SavedStateHandle
 import com.desmond.ofd.diag.CheckDiagnostics
 import com.desmond.ofd.diag.DeviceDiagnostics
 import com.desmond.ofd.download.DownloadParams
@@ -18,7 +19,7 @@ import org.robolectric.annotation.Config
 class HomeViewModelDownloadTest {
     @Test fun hands_the_unresolved_source_to_the_foreground_work_and_keeps_the_selected_check() {
         var queued: DownloadParams? = null
-        val viewModel = HomeViewModel(RuntimeEnvironment.getApplication(), enqueueDownload = { _, params ->
+        val viewModel = HomeViewModel(RuntimeEnvironment.getApplication(), SavedStateHandle(), enqueueDownload = { _, params ->
             queued = params
             "queued-id"
         })
@@ -38,8 +39,23 @@ class HomeViewModelDownloadTest {
         assertEquals(selected.md5, queued.expectedMd5)
     }
 
+    @Test fun a_report_does_not_name_the_server_that_google_picked_for_the_users_provider() {
+        var queued: DownloadParams? = null
+        val viewModel = HomeViewModel(RuntimeEnvironment.getApplication(), SavedStateHandle(), enqueueDownload = { _, params ->
+            queued = params
+            "queued-id"
+        })
+        val selected = BackendOutcome.Success(
+            "CPH2749_17.0.2.301(EX01)", FirmwareSource.Direct("https://android.googleapis.com/packages/a.zip"),
+            displayUrl = "https://rr6---sn-uhvcpaxoa-bg9e.gvt1.com/packages/data/a.zip?mip=203.0.113.7", sizeBytes = 1, md5 = null,
+        )
+        val check = CheckDiagnostics(device = DeviceDiagnostics(model = "CPH2749"), backends = emptyList(), winner = "danielspringer.at")
+        viewModel.startDownload(Uri.parse("content://documents/selected"), selected, "firmware.zip", check)
+        assertEquals("danielspringer.at / android.googleapis.com", queued!!.diagnostics!!.sourceLabel)
+    }
+
     @Test fun service_start_failure_is_reported_to_the_ui() {
-        val viewModel = HomeViewModel(RuntimeEnvironment.getApplication(), enqueueDownload = { _, _ ->
+        val viewModel = HomeViewModel(RuntimeEnvironment.getApplication(), SavedStateHandle(), enqueueDownload = { _, _ ->
             throw IllegalStateException("Service start refused")
         })
         val selected = BackendOutcome.Success(

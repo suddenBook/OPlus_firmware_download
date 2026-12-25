@@ -87,7 +87,8 @@ data class DeviceSnapshot(
  * report module never has to know about device properties or read them itself.
  */
 fun DeviceSnapshot.toDiagnostics(): DeviceDiagnostics = DeviceDiagnostics(
-    model = if (modelCode == productName) productName else "$productName / $modelCode",
+    model = productName,
+    modelCode = modelCode,
     marketName = marketName,
     firmwareVersion = displayId,
     otaBuild = otaVersion,
@@ -96,5 +97,7 @@ fun DeviceSnapshot.toDiagnostics(): DeviceDiagnostics = DeviceDiagnostics(
     androidRelease = androidRelease,
     sdkInt = sdkInt,
     region = saleRegion?.code ?: "-",
+    regionMark = regionMark,
+    regionType = regionType,
     nvId = nvId,
 )

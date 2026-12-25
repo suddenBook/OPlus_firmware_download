@@ -2,6 +2,7 @@ package com.desmond.ofd.ui.screens
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -27,9 +28,11 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -39,6 +42,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -49,11 +54,12 @@ import com.desmond.ofd.diag.render
 import com.desmond.ofd.device.DeviceProps
 import com.desmond.ofd.device.DeviceSnapshot
 import com.desmond.ofd.download.DownloadCoordinator
+import com.desmond.ofd.ui.readableWidth
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HomeScreen(modifier: Modifier = Modifier) {
+fun HomeScreen(modifier: Modifier = Modifier, vm: HomeViewModel = viewModel(factory = HomeViewModel.Factory)) {
     val ctx = LocalContext.current
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -62,35 +68,50 @@ fun HomeScreen(modifier: Modifier = Modifier) {
     val downloadInProgressMessage = stringResource(R.string.download_already_in_progress)
     val copiedMessagePattern = stringResource(R.string.copied_to_clipboard, "%s")
     val downloadLinkFailedPattern = stringResource(R.string.download_link_failed, "%s")
-    val copyUrlFailedMessage = stringResource(R.string.copy_url_failed)
+    val choiceLostMessage = stringResource(R.string.download_choice_lost)
+    val pickerMissingMessage = stringResource(R.string.file_picker_missing)
 
-    val vm: HomeViewModel = viewModel(factory = HomeViewModel.Factory)
     val state by vm.state.collectAsStateWithLifecycle()
+    val linkCopy by vm.linkCopy.collectAsStateWithLifecycle()
 
     val snapshot = remember { DeviceProps.snapshot() }
+
+    /** Shows [message] at once, in place of an earlier one. */
+    fun tell(message: String, duration: SnackbarDuration = SnackbarDuration.Short) {
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(message, duration = duration)
+        }
+    }
 
     val savePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
-        val pendingDownload = vm.pendingDownload
-        vm.pendingDownload = null
+        val pendingDownload = vm.endPicking()
         val uri = result.data?.data
         if (result.resultCode != Activity.RESULT_OK || uri == null) return@rememberLauncherForActivityResult
         if (pendingDownload == null) {
             // The app was restarted while the dialog was open, and nobody knows what the document was for.
             DownloadCoordinator.get(ctx).discardUnused(uri)
+            tell(choiceLostMessage, SnackbarDuration.Long)
             return@rememberLauncherForActivityResult
         }
-        scope.launch {
-            val message = when (val res = vm.startDownload(
+        tell(
+            when (val res = vm.startDownload(
                 uri, pendingDownload.outcome, pendingDownload.displayName, pendingDownload.check,
             )) {
                 is DownloadStart.Started -> downloadStartedMessage
                 DownloadStart.AlreadyRunning -> downloadInProgressMessage
                 is DownloadStart.Failed -> downloadLinkFailedPattern.format(res.reason)
-            }
-            snackbarHostState.showSnackbar(message)
-        }
+            },
+        )
+    }
+
+    fun openPicker(displayName: String) = try {
+        savePicker.launch(createFirmwareDocumentIntent(displayName))
+    } catch (_: ActivityNotFoundException) {
+        vm.endPicking()
+        tell(pickerMissingMessage, SnackbarDuration.Long)
     }
 
     // POST_NOTIFICATIONS is needed for the FGS notification on Android 13+. We ask only
@@ -101,18 +122,19 @@ fun HomeScreen(modifier: Modifier = Modifier) {
     ) { _ ->
         // Regardless of grant, proceed to the SAF picker — the download itself doesn't
         // require notification permission, the user just won't see a system notification.
-        vm.pendingDownload?.let { savePicker.launch(createFirmwareDocumentIntent(it.displayName)) }
+        val choice = vm.pendingDownload
+        if (choice != null) openPicker(choice.displayName) else tell(choiceLostMessage, SnackbarDuration.Long)
     }
 
-    fun launchDownloadFlow(intent: PendingDownload) {
-        if (vm.pendingDownload != null) return
-        vm.pendingDownload = intent
+    fun launchDownloadFlow(choice: PendingDownload) {
+        if (vm.isBeingDownloaded(choice)) return tell(downloadInProgressMessage)
+        if (!vm.beginPicking(choice)) return
         // minSdk = 33; POST_NOTIFICATIONS is always required.
         val granted = ContextCompat.checkSelfPermission(
             ctx, Manifest.permission.POST_NOTIFICATIONS,
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
-            savePicker.launch(createFirmwareDocumentIntent(intent.displayName))
+            openPicker(choice.displayName)
         } else {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -133,13 +155,15 @@ fun HomeScreen(modifier: Modifier = Modifier) {
                 .fillMaxSize()
                 .padding(padding)
                 .padding(horizontal = 16.dp, vertical = 12.dp)
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(rememberScrollState())
+                .readableWidth(),
             verticalArrangement = Arrangement.Top,
         ) {
             DetectedDeviceCard(
                 snapshot = snapshot,
                 isLoading = state is HomeUiState.Loading,
                 onCheckClick = { vm.checkAuto() },
+                onCancelClick = { vm.reset() },
             )
 
             when (val s = state) {
@@ -148,28 +172,20 @@ fun HomeScreen(modifier: Modifier = Modifier) {
                     Spacer(Modifier.height(16.dp))
                     ResultCard(
                         state = s,
+                        linkCopy = linkCopy,
                         onDownloadClick = {
-                            val winner = s.winnerOutcome ?: return@ResultCard
-                            val name = suggestedFilename(s.marketingName, winner.versionName)
-                            launchDownloadFlow(PendingDownload(winner, name, vm.checkDiagnostics(s)))
+                            val offer = s.offer ?: return@ResultCard
+                            val name = suggestedFilename(s.marketingName, offer.versionName)
+                            launchDownloadFlow(PendingDownload(offer, name, vm.checkDiagnostics(s)))
                         },
-                        onCopied = { label ->
-                            scope.launch {
-                                snackbarHostState.showSnackbar(
-                                    copiedMessagePattern.format(label),
-                                )
-                            }
-                        },
-                        onCopyUrl = { s.winnerOutcome?.let { winner -> vm.resolveShareableUrl(winner) } },
-                        onCopyFailed = {
-                            scope.launch { snackbarHostState.showSnackbar(copyUrlFailedMessage) }
-                        },
+                        onCopyUrlClick = { s.offer?.let(vm::copyLink) },
+                        onCopied = { label -> tell(copiedMessagePattern.format(label)) },
                         diagnosticsText = { vm.checkDiagnostics(s).render() },
                     )
                 }
-                is HomeUiState.Error -> {
+                HomeUiState.UnsupportedDevice -> {
                     Spacer(Modifier.height(16.dp))
-                    ErrorCard(s.message)
+                    ErrorCard(stringResource(R.string.unsupported_device))
                 }
             }
 
@@ -200,6 +216,7 @@ private fun DetectedDeviceCard(
     snapshot: DeviceSnapshot,
     isLoading: Boolean,
     onCheckClick: () -> Unit,
+    onCancelClick: () -> Unit,
 ) {
     val productName = Build.PRODUCT
     val marketingName = snapshot.marketName
@@ -219,15 +236,26 @@ private fun DetectedDeviceCard(
             )
             Spacer(Modifier.height(2.dp))
             Text(
-                text = listOfNotNull(
+                text = listOf(
                     productName,
                     "Android ${Build.VERSION.RELEASE}",
                     "SDK ${Build.VERSION.SDK_INT}",
-                    snapshot.saleRegion?.code,
                 ).joinToString("  •  "),
                 style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            // The two facts that decide what the check may offer.
+            val unknown = stringResource(R.string.unknown_value)
+            for (fact in listOf(
+                stringResource(R.string.installed_version, snapshot.displayId?.let(::firmwareVersion) ?: unknown),
+                stringResource(R.string.device_region, snapshot.saleRegion?.code ?: unknown),
+            )) {
+                Text(
+                    text = fact,
+                    style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
 
             Spacer(Modifier.height(16.dp))
             Button(
@@ -249,16 +277,23 @@ private fun DetectedDeviceCard(
                     Text(stringResource(R.string.check_for_firmware))
                 }
             }
+            if (isLoading) {
+                Spacer(Modifier.height(4.dp))
+                TextButton(onClick = onCancelClick, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.cancel))
+                }
+            }
         }
     }
 }
 
 @Composable
 private fun ErrorCard(message: String) {
-    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+    val title = stringResource(R.string.couldnt_check)
+    ElevatedCard(modifier = Modifier.fillMaxWidth().semantics { paneTitle = "$title $message" }) {
         Column(Modifier.padding(16.dp)) {
             Text(
-                text = stringResource(R.string.couldnt_check),
+                text = title,
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.error,
             )

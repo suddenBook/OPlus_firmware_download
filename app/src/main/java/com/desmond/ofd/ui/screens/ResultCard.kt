@@ -1,6 +1,7 @@
 package com.desmond.ofd.ui.screens
 
 import android.content.ClipData
+import android.os.SystemClock
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -23,90 +24,89 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import com.desmond.ofd.R
 import com.desmond.ofd.backend.BackendId
-import com.desmond.ofd.firmware.parseFirmwareUrlExpiresEpochSeconds
+import com.desmond.ofd.backend.VersionRelation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
 fun ResultCard(
     state: HomeUiState.Result,
+    linkCopy: LinkCopy,
     onDownloadClick: () -> Unit,
+    onCopyUrlClick: () -> Unit,
     onCopied: (label: String) -> Unit,
-    /** Mints a fresh shareable link, or null when one could not be produced. */
-    onCopyUrl: suspend () -> String?,
-    onCopyFailed: () -> Unit,
     /** Rendered on demand, so the report is never built for checks that went fine. */
     diagnosticsText: () -> String,
     modifier: Modifier = Modifier,
 ) {
-    val winnerOutcome = state.winnerOutcome
+    val offer = state.offer
     val md5Label = stringResource(R.string.md5)
-    val downloadUrlLabel = stringResource(R.string.download_url)
 
-    ElevatedCard(modifier = modifier.fillMaxWidth()) {
+    val summary = summaryOf(state)
+    // A screen reader announces a pane when it appears. It would ignore a live region that is new itself.
+    ElevatedCard(modifier = modifier.fillMaxWidth().semantics { paneTitle = summary }) {
         Column(Modifier.padding(16.dp)) {
             Text(
-                text = stringResource(R.string.latest_firmware),
+                text = captionOf(state),
                 style = MaterialTheme.typography.labelLarge.copy(lineHeight = 22.sp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(6.dp))
 
-            if (winnerOutcome == null) {
-                NoResultsBlock(state, diagnosticsText, onCopied)
+            if (offer == null) {
+                NothingToOffer(state, diagnosticsText, onCopied)
             } else {
                 Text(
-                    text = firmwareVersion(winnerOutcome.versionName),
+                    text = firmwareVersion(offer.versionName),
                     style = MaterialTheme.typography.titleLarge.copy(lineHeight = 32.sp),
                 )
+                for (remark in remarksOn(state)) Explanation(remark)
 
                 Spacer(Modifier.height(16.dp))
                 MetadataRow(
-                    sizeBytes = winnerOutcome.sizeBytes,
-                    buildDate = extractBuildDate(winnerOutcome),
+                    sizeBytes = offer.sizeBytes,
+                    buildDate = buildDateOf(offer),
                 )
 
                 Spacer(Modifier.height(12.dp))
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Md5Row(
-                    md5 = winnerOutcome.md5,
+                    md5 = offer.md5,
                     onCopy = { onCopied(md5Label) },
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                 Spacer(Modifier.height(12.dp))
                 BackendsBreakdown(state)
+                CopyDiagnostics(state, diagnosticsText, onCopied)
 
                 Spacer(Modifier.height(12.dp))
-                val clipboard = LocalClipboard.current
-                val scope = rememberCoroutineScope()
-                var copiedLinkExpiresAt by remember(winnerOutcome) { mutableStateOf<Long?>(null) }
-                var copying by remember(winnerOutcome) { mutableStateOf(false) }
-
                 // The countdown belongs to the *copied* link and starts when that link is minted.
                 // Showing a check-time countdown would tick down against a URL nobody is using —
                 // the Download button mints its own and is unaffected by this expiring.
-                copiedLinkExpiresAt?.let { expiresAt ->
-                    ExpiryRow(expiresAt = expiresAt)
-                    Spacer(Modifier.height(12.dp))
+                when (linkCopy) {
+                    LinkCopy.None, LinkCopy.Working -> Unit
+                    is LinkCopy.Copied -> CopiedLinkStatus(linkCopy.expiresAt)
+                    is LinkCopy.Failed -> LinkStatus(LocalResources.current.linkText(linkCopy.problem), isProblem = true)
                 }
 
                 Button(
@@ -115,26 +115,13 @@ fun ResultCard(
                 ) {
                     Icon(painterResource(R.drawable.ic_download), contentDescription = null)
                     Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.download_with_size, formatBytes(winnerOutcome.sizeBytes)))
+                    Text(stringResource(R.string.download_with_size, formatBytes(offer.sizeBytes)))
                 }
                 Spacer(Modifier.height(4.dp))
+                val copying = linkCopy == LinkCopy.Working
                 TextButton(
                     enabled = !copying,
-                    onClick = {
-                        scope.launch {
-                            copying = true
-                            val url = try { onCopyUrl() } finally { copying = false }
-                            if (url.isNullOrBlank()) {
-                                onCopyFailed()
-                                return@launch
-                            }
-                            clipboard.setClipEntry(
-                                ClipEntry(ClipData.newPlainText(downloadUrlLabel, url)),
-                            )
-                            copiedLinkExpiresAt = parseFirmwareUrlExpiresEpochSeconds(url)
-                            onCopied(downloadUrlLabel)
-                        }
-                    },
+                    onClick = onCopyUrlClick,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     // Minting a link takes network requests. A disabled button alone reads as
@@ -230,45 +217,57 @@ private fun Md5Row(md5: String?, onCopy: (String) -> Unit) {
     }
 }
 
+/** Says that the link was copied, and for how long it works. */
 @Composable
-private fun ExpiryRow(expiresAt: Long, modifier: Modifier = Modifier) {
-    val now by produceState(initialValue = System.currentTimeMillis() / 1000L) {
+private fun CopiedLinkStatus(expiresAt: Long?) {
+    val copied = stringResource(R.string.copied_to_clipboard, stringResource(R.string.download_url))
+    if (expiresAt == null) {
+        LinkStatus(copied, icon = R.drawable.ic_check)
+        return
+    }
+    val now by produceState(initialValue = SystemClock.elapsedRealtime(), expiresAt) {
         while (true) {
+            value = SystemClock.elapsedRealtime()
             delay(1000L)
-            value = System.currentTimeMillis() / 1000L
         }
     }
-    val secondsLeft = (expiresAt - now).coerceAtLeast(0L)
-    val isExpired = secondsLeft == 0L
-    val color = if (isExpired) MaterialTheme.colorScheme.error
-    else MaterialTheme.colorScheme.onSurfaceVariant
+    val secondsLeft = (expiresAt - now).coerceAtLeast(0L) / 1000
+    LinkStatus(
+        text = when {
+            secondsLeft == 0L -> stringResource(R.string.url_expired_recheck)
+            secondsLeft >= 60 -> stringResource(R.string.url_valid_minutes_seconds, secondsLeft / 60, secondsLeft % 60)
+            else -> stringResource(R.string.url_valid_seconds, secondsLeft)
+        },
+        isProblem = secondsLeft == 0L,
+        announcement = copied,
+    )
+}
 
-    Row(
-        modifier = modifier,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
+/** What there is to know about the link that the user wanted to copy. */
+@Composable
+private fun LinkStatus(
+    text: String,
+    isProblem: Boolean = false,
+    @DrawableRes icon: Int = if (isProblem) R.drawable.ic_error_outline else R.drawable.ic_schedule,
+    /** What a screen reader says when this appears. The countdown would be too much. */
+    announcement: String = text,
+) {
+    val color = if (isProblem) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+    Row(Modifier.semantics { paneTitle = announcement }, verticalAlignment = Alignment.CenterVertically) {
         Icon(
-            painter = painterResource(if (isExpired) R.drawable.ic_error_outline else R.drawable.ic_schedule),
+            painter = painterResource(icon),
             contentDescription = null,
             tint = color,
             modifier = Modifier.size(16.dp),
         )
         Spacer(Modifier.width(6.dp))
-        val text = when {
-            isExpired -> stringResource(R.string.url_expired_recheck)
-            secondsLeft >= 60 -> stringResource(
-                R.string.url_valid_minutes_seconds,
-                secondsLeft / 60,
-                secondsLeft % 60,
-            )
-            else -> stringResource(R.string.url_valid_seconds, secondsLeft)
-        }
         Text(
             text = text,
             style = MaterialTheme.typography.bodySmall,
             color = color,
         )
     }
+    Spacer(Modifier.height(12.dp))
 }
 
 @Composable
@@ -279,6 +278,11 @@ private fun BackendsBreakdown(state: HomeUiState.Result) {
             label = stringResource(backendLabelRes(id)),
             outcome = outcome,
             isWinner = state.winner == id,
+            detail = when (outcome) {
+                is BackendOutcome.Success ->
+                    state.rowLabel(id)?.let { stringResource(it, firmwareVersion(outcome.versionName)) }.orEmpty()
+                is BackendOutcome.Failure -> LocalResources.current.failureText(outcome, state.device)
+            },
         )
     }
 }
@@ -290,7 +294,7 @@ private fun backendLabelRes(id: BackendId): Int = when (id) {
 }
 
 @Composable
-private fun BackendRow(label: String, outcome: BackendOutcome, isWinner: Boolean) {
+private fun BackendRow(label: String, outcome: BackendOutcome, isWinner: Boolean, detail: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         when (outcome) {
             is BackendOutcome.Success -> Icon(
@@ -313,17 +317,6 @@ private fun BackendRow(label: String, outcome: BackendOutcome, isWinner: Boolean
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurface,
             )
-            val detail = when (outcome) {
-                is BackendOutcome.Success -> {
-                    val ver = firmwareVersion(outcome.versionName)
-                    if (isWinner) {
-                        stringResource(R.string.backend_newest, ver)
-                    } else {
-                        stringResource(R.string.backend_older, ver)
-                    }
-                }
-                is BackendOutcome.Failure -> backendMessageText(outcome.message)
-            }
             Text(
                 text = detail,
                 style = MaterialTheme.typography.bodySmall,
@@ -334,67 +327,116 @@ private fun BackendRow(label: String, outcome: BackendOutcome, isWinner: Boolean
 }
 
 @Composable
-private fun backendMessageText(message: BackendMessage): String = when (message) {
-    is BackendMessage.Resource -> stringResource(
-        message.resId,
-        *message.args.toTypedArray(),
+private fun captionOf(state: HomeUiState.Result): String = stringResource(
+    if (state.offer != null && state.outOfReach != null) R.string.latest_downloadable_firmware
+    else R.string.latest_firmware,
+)
+
+/** What the user has to know about the build or the heading above. */
+@Composable
+private fun remarksOn(state: HomeUiState.Result): List<String> {
+    val older = state.winnerOutcome.takeIf { state.relation == VersionRelation.OLDER }
+    return listOfNotNull(
+        when {
+            state.relation == VersionRelation.SAME -> stringResource(R.string.already_installed)
+            state.relation == VersionRelation.UNKNOWN -> stringResource(R.string.not_comparable_with_installed)
+            older != null && state.outOfReach == null ->
+                stringResource(R.string.newest_is_older, firmwareVersion(older.versionName))
+            else -> null
+        },
+        state.outOfReach?.let { stringResource(R.string.newer_out_of_reach, firmwareVersion(it)) },
+        // Next to a newer build, or a check that failed as a whole, this would say nothing new.
+        stringResource(R.string.result_incomplete).takeIf {
+            state.isIncomplete && !state.isInconclusive &&
+                state.relation != VersionRelation.NEWER && state.relation != VersionRelation.UNKNOWN
+        },
     )
-    is BackendMessage.Raw -> message.value
+}
+
+/** The result in one sentence. */
+@Composable
+private fun summaryOf(state: HomeUiState.Result): String {
+    val offer = state.offer
+    val headline = if (offer == null) headingWithoutOffer(state) else "${captionOf(state)} ${firmwareVersion(offer.versionName)}"
+    return (listOf(headline) + remarksOn(state)).joinToString(" ")
 }
 
 @Composable
-private fun NoResultsBlock(
+private fun headingWithoutOffer(state: HomeUiState.Result): String = stringResource(
+    when {
+        state.isInconclusive -> R.string.couldnt_check
+        state.outOfReach != null -> R.string.newer_exists
+        state.winner != null -> R.string.nothing_newer
+        else -> R.string.no_firmware_found
+    },
+)
+
+/** A sentence about what stands above it. */
+@Composable
+private fun Explanation(text: String) {
+    Spacer(Modifier.height(4.dp))
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun NothingToOffer(
     state: HomeUiState.Result,
     diagnosticsText: () -> String,
     onCopied: (String) -> Unit,
 ) {
-    Text(
-        text = stringResource(R.string.no_firmware_found),
-        style = MaterialTheme.typography.titleMedium,
-        color = MaterialTheme.colorScheme.error,
-    )
-    Spacer(Modifier.height(8.dp))
-    BackendsBreakdown(state)
-
-    // Offered only when nothing was found, which is the case where the user has no other way to
-    // tell us what happened. On a successful check this would be permanent clutter beside the
-    // primary action, even when one backend failed: that is routine for any model danielspringer
-    // does not list.
+    val heading = headingWithoutOffer(state)
+    if (state.isInconclusive || state.winner == null && state.outOfReach == null) {
+        Text(heading, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.titleMedium)
+    } else {
+        // Finding nothing newer is not an error.
+        Text(heading, style = MaterialTheme.typography.titleLarge.copy(lineHeight = 32.sp))
+    }
+    for (remark in remarksOn(state)) Explanation(remark)
     Spacer(Modifier.height(12.dp))
+    BackendsBreakdown(state)
+    CopyDiagnostics(state, diagnosticsText, onCopied)
+}
+
+/**
+ * Offered as soon as one source failed, also when the other one had a build. Nobody would learn of
+ * the reason otherwise. It stands out only when there is nothing else to do.
+ */
+@Composable
+private fun CopyDiagnostics(
+    state: HomeUiState.Result,
+    diagnosticsText: () -> String,
+    onCopied: (String) -> Unit,
+) {
+    if (state.outcomes().none { (_, outcome) -> outcome is BackendOutcome.Failure }) return
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     val label = stringResource(R.string.copy_diagnostics)
-    OutlinedButton(
-        onClick = {
-            scope.launch {
-                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(label, diagnosticsText())))
-                onCopied(label)
-            }
-        },
-        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-    ) {
+    val content = stringResource(R.string.diagnostics)
+    val copy: () -> Unit = {
+        scope.launch {
+            clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(content, diagnosticsText())))
+            onCopied(content)
+        }
+    }
+    if (state.winner != null) {
+        TextButton(onClick = copy) { Text(label) }
+        return
+    }
+    Spacer(Modifier.height(12.dp))
+    OutlinedButton(onClick = copy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
         Icon(painterResource(R.drawable.ic_content_copy), contentDescription = null)
         Spacer(Modifier.width(8.dp))
         Text(label)
     }
 }
 
-private fun firmwareVersion(versionName: String): String =
+/** The version without the model in front of it, which the device card names already. */
+internal fun firmwareVersion(versionName: String): String =
     versionName.substringAfter('_', missingDelimiterValue = versionName)
-
-private fun extractBuildDate(outcome: BackendOutcome.Success): String? {
-    // The dated path segment only exists in the *resolved* CDN link, never in a gate URL.
-    Regex("""/component-ota/(\d{2})/(\d{2})/(\d{2})/""").find(outcome.displayUrl)?.let {
-        val (y, m, d) = it.destructured
-        return "20$y-$m-$d"
-    }
-    val withTimestamp = outcome.realOtaVersion ?: outcome.versionName
-    Regex("""_(\d{4})(\d{2})(\d{2})""").find(withTimestamp)?.let {
-        val (y, m, d) = it.destructured
-        return "$y-$m-$d"
-    }
-    return null
-}
 
 private fun formatBytes(bytes: Long): String = when {
     bytes <= 0 -> "—"

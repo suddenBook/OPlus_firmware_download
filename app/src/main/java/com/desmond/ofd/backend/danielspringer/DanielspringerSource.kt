@@ -40,8 +40,8 @@ sealed interface DanielspringerLookup {
     /** The site answered with something the app cannot read. [detail] is for the diagnostics report. */
     data class UnreadableAnswer(val detail: String) : Failed
 
-    /** The build is listed, but its link could not be verified to serve the complete package. */
-    data class LinkUnverified(val problem: LinkProblem) : Failed
+    /** The build [offeredVersion] is listed, but its link could not be verified to serve the complete package. */
+    data class LinkUnverified(val problem: LinkProblem, val offeredVersion: String) : Failed
 }
 
 /** The danielspringer backend: finds the phone's newest build through [DanielspringerApi] and checks its link. */
@@ -79,6 +79,6 @@ class DanielspringerSource internal constructor(
                 realOtaVersion = release.otaVersion?.takeIf { it.isNotBlank() },
                 expiresAtEpochSeconds = parseFirmwareUrlExpiresEpochSeconds(probed.resolvedUrl),
             )
-            is FirmwareUrlProbeResult.Failure -> DanielspringerLookup.LinkUnverified(probed.problem)
+            is FirmwareUrlProbeResult.Failure -> DanielspringerLookup.LinkUnverified(probed.problem, release.version)
         }
 }

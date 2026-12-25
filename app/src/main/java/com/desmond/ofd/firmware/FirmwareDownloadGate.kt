@@ -18,21 +18,17 @@ internal object FirmwareDownloadGate {
             parsed.encodedPath.endsWith("/downloadCheck")
     }
 
-    suspend fun resolve(
-        url: String,
-        httpClient: OkHttpClient,
-        tag: Any? = null,
-    ): FirmwareDownloadGateResult {
+    suspend fun resolve(url: String, httpClient: OkHttpClient): FirmwareDownloadGateResult {
         if (!isOplusDownloadGate(url)) {
             return FirmwareDownloadGateResult.Success(url)
         }
 
-        val builder = Request.Builder()
+        val request = Request.Builder()
             .url(url)
             .header(FIRMWARE_ID_HEADER, FIRMWARE_ID_VALUE) // defeats the 2306 anti-leech gate
             .header("User-Agent", FIRMWARE_USER_AGENT)
             .header("Accept", "*/*")
-        if (tag != null) builder.tag(tag)
+            .build()
 
         val noRedirectClient = httpClient.newBuilder()
             .followRedirects(false)
@@ -40,7 +36,7 @@ internal object FirmwareDownloadGate {
             .build()
 
         return try {
-            noRedirectClient.newCall(builder.build()).await().use(::parseGateResponse)
+            noRedirectClient.newCall(request).await().use(::parseGateResponse)
         } catch (e: IOException) {
             FirmwareDownloadGateResult.Failure(LinkProblem.Request(e.toTrouble()))
         }

@@ -6,7 +6,9 @@ Minimum supported Android version: Android 13.
 
 ## Backends
 
-The app queries two sources in parallel.
+The app queries two sources in parallel. Each has 30 seconds, including the check of its download link. After that its row says that it took too long, so an unreachable server holds back the other result for 30 seconds at most.
+
+A running check can be canceled. When the app leaves the screen, the check stops, because Android 15 and later soon take the network away from an app in the background, and it starts again when the user returns. While a download is running the app keeps its network, and the check goes on.
 
 ### realme-ota
 
@@ -53,11 +55,15 @@ The app reads these values from the phone it runs on:
 - `ro.product.model` and the Android version, in case the others do not name the model code or the ColorOS version
 - `ro.vendor.oplus.market.enname` or `ro.vendor.oplus.market.name`, for the screen, the report, and the suggested file name
 
-The region mark names the region the firmware was built for; if it is missing, the region type does, and then the NV ID. If none of them names a region, the app says that it could not read the device and offers nothing, because a guess could offer another region's build.
+The region mark names the region the firmware was built for; if it is missing, the region type does, and then the NV ID. If none of them names a region, the app asks neither source and says so, because a guess could offer another region's build. The Home screen shows the installed version and the region.
 
-Android does not expose most of them through its public APIs, so the app reads `android.os.SystemProperties` by reflection and falls back to `getprop`.
+A phone of another maker has no OTA version. On such a phone the app asks neither source and says which brands it supports.
+
+Android does not expose most of these values through its public APIs, so the app reads `android.os.SystemProperties` by reflection and falls back to `getprop`.
 
 ## Version selection
+
+A build counts only if its version name starts with the model code of the phone and an underscore, whichever source it comes from.
 
 Display versions are compared by their numeric body, ignoring the model prefix and the region suffix:
 
@@ -69,6 +75,17 @@ PLK110_16.0.5.702(CN01)
 Here `16.0.7.206` is newer than `16.0.5.702`.
 
 The newest result wins, and a tie goes to realme-ota. A version that cannot be parsed counts as older than one that can. If neither can be parsed, that is a tie as well, because comparing them as strings would leave the choice to the alphabet.
+
+The winner is then compared with the installed build, `ro.build.display.id`:
+
+- A newer build is offered.
+- The installed build is marked as installed and still offered.
+- For an older build the app says that it found nothing newer. It offers neither a download nor a link, because an older build can leave a phone unusable.
+- If one of the two names holds no comparable version, the build is offered with a note that the user has to compare them.
+
+The app does not call a phone up to date when it cannot know. If a source names a newer build that the app cannot offer, the card names that build too. If a source gave no answer and the other one has nothing newer, the card says that the result is incomplete.
+
+The row of the other source says whether its build is the same version, older, or not comparable. If both sources have the same version but different files, which shows in the size or the MD5, the row says that too.
 
 ## Download behavior
 
@@ -98,7 +115,7 @@ The downloader supports:
 
 The MD5 comes from the backend if it names one, or else from the checksum header of the CDN: `x-amz-meta-filemd5` in China, `x-oss-meta-filemd5` elsewhere. Older packages can lack that header. Without any checksum the download completes unverified.
 
-`Copy URL` resolves and verifies a link when pressed. The countdown shown afterwards belongs to that copied link; a link without an expiry has none. Downloads from a gate renew their own links; the direct links that danielspringer.at lists for a few builds do not expire.
+`Copy URL` resolves and verifies a link when pressed. The countdown shown afterwards belongs to that copied link and goes by the server's clock, because the date of the phone can be wrong. A link without an expiry has none. Downloads from a gate renew their own links; the direct links that danielspringer.at lists for a few builds do not expire.
 
 That countdown varies between runs, which is expected. OPPO's gate signs a link for 10 minutes in China and for 30 in Europe, India, and Singapore, and hands out the same link again for about 5 minutes before it signs the next one. So a copied link has about 5 to 10 minutes left in China and about 25 to 30 in the other regions. Measured on the CN edge:
 
@@ -114,7 +131,17 @@ Canceling a download cancels its HTTP calls, removes it from the Downloads tab a
 
 ## Diagnostics
 
-A failed download, or a check in which neither source had a suitable build, offers a copy-pasteable report with the device, the firmware, each backend's result, and the error. The phone's own network address is left out, and file paths are reduced to the storage provider and file name.
+A failed download offers a copy-pasteable report, and so does a check in which a source failed, even if the other one had a build. The report contains:
+
+- the version of the app and the time of the check
+- the product name, the marketing name, and the model code
+- the installed build with its OTA, ColorOS, and Android versions
+- the region, the raw values it was read from, and the NV ID
+- for each source the version, size, and MD5 of its build, or the reason why it has none
+- which source won, and how its build compares with the installed one
+- for a failed download also its source, its target, the expected size and MD5, and the error
+
+Links are cut down to their host, because the rest can be a signature. The phone's own network address is left out, and file paths are reduced to the storage provider and file name.
 
 ## Building
 

@@ -11,8 +11,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        // Holds a random id that nothing uses. An update or a restored backup can bring it along.
-        deleteSharedPreferences("ofd_mirror")
+        // Nothing reads these any more. An update or a restored backup can bring them along.
+        for (name in listOf("ofd_mirror", "ofd_danielspringer")) deleteSharedPreferences(name)
         setContent {
             OPlusTheme {
                 AppRoot()

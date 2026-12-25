@@ -1,8 +1,10 @@
 package com.desmond.ofd.ui.screens
 
 import android.app.LocaleManager
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.LocaleList
+import android.text.format.DateFormat
 import androidx.annotation.StringRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
@@ -26,6 +28,8 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.ListItemShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -37,23 +41,34 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.desmond.ofd.BuildConfig
 import com.desmond.ofd.R
+import com.desmond.ofd.ui.readableWidth
 import com.desmond.ofd.update.UpdateChecker
 import kotlinx.coroutines.launch
+import java.util.Date
+import java.util.Locale
 
-private const val URL_REALME_OTA = "https://github.com/R0rt1z2/realme-ota"
 private const val URL_DANIELSPRINGER = "https://roms.danielspringer.at/index.php?view=ota"
 private const val URL_SOURCE = "https://github.com/suddenBook/OPlus_firmware_download"
+private const val URL_LATEST_RELEASE = "$URL_SOURCE/releases/latest"
 
 private data class LanguageOption(
     val tag: String,
     @param:StringRes val labelRes: Int,
 )
+
+/** Android's own settings store a whole locale such as zh-Hans-CN, so only language and script count. */
+private fun LanguageOption.isChosen(chosen: LocaleList): Boolean =
+    if (tag.isEmpty() || chosen.isEmpty) tag.isEmpty() && chosen.isEmpty
+    else LocaleList.matchesLanguageAndScript(Locale.forLanguageTag(tag), chosen[0])
 
 private val languageOptions = listOf(
     LanguageOption("", R.string.language_system),
@@ -62,69 +77,50 @@ private val languageOptions = listOf(
     LanguageOption("zh-Hant", R.string.language_traditional_chinese),
 )
 
-private sealed interface UpdateUiState {
-    data object Idle : UpdateUiState
-    data object Checking : UpdateUiState
-    data class UpToDate(val current: String) : UpdateUiState
-    data class Newer(val latestTag: String, val htmlUrl: String, val notes: String?) : UpdateUiState
-    data class Failed(val message: String) : UpdateUiState
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(modifier: Modifier = Modifier) {
+fun SettingsScreen(modifier: Modifier = Modifier, vm: SettingsViewModel = viewModel { SettingsViewModel() }) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val updateState by vm.update.collectAsStateWithLifecycle()
     val localeManager = remember(ctx) { ctx.getSystemService(LocaleManager::class.java) }
-    var selectedLanguageTag by remember(localeManager) {
-        mutableStateOf(localeManager.applicationLocales.toLanguageTags())
-    }
-    var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
-    var showReleaseDialog by remember { mutableStateOf<UpdateUiState.Newer?>(null) }
+    var chosenLanguages by remember(localeManager) { mutableStateOf(localeManager.applicationLocales) }
+    val noBrowserMessage = stringResource(R.string.no_app_for_link)
 
     fun open(url: String) {
-        val _ = runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, url.toUri())) }
+        try {
+            ctx.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
+        } catch (_: ActivityNotFoundException) {
+            scope.launch {
+                snackbarHostState.currentSnackbarData?.dismiss()
+                snackbarHostState.showSnackbar(noBrowserMessage)
+            }
+        }
     }
 
     fun setLanguage(tag: String) {
-        selectedLanguageTag = tag
-        localeManager.applicationLocales = if (tag.isBlank()) {
-            LocaleList.getEmptyLocaleList()
-        } else {
-            LocaleList.forLanguageTags(tag)
-        }
-    }
-
-    fun checkForUpdate() {
-        if (updateState is UpdateUiState.Checking) return
-        updateState = UpdateUiState.Checking
-        scope.launch {
-            updateState = when (val r = UpdateChecker.check(BuildConfig.VERSION_NAME)) {
-                is UpdateChecker.Result.UpToDate -> UpdateUiState.UpToDate(r.current)
-                is UpdateChecker.Result.Newer -> {
-                    val s = UpdateUiState.Newer(r.latestTag, r.htmlUrl, r.notes)
-                    showReleaseDialog = s
-                    s
-                }
-                is UpdateChecker.Result.Failed -> UpdateUiState.Failed(r.message)
-            }
-        }
+        val languages = if (tag.isBlank()) LocaleList.getEmptyLocaleList() else LocaleList.forLanguageTags(tag)
+        chosenLanguages = languages
+        localeManager.applicationLocales = languages
     }
 
     Scaffold(
         modifier = modifier,
         topBar = { CenterAlignedTopAppBar(title = { Text(stringResource(R.string.nav_info)) }) },
+        snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
                 .padding(horizontal = 16.dp, vertical = 12.dp)
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(rememberScrollState())
+                .readableWidth(),
         ) {
             SectionHeader(stringResource(R.string.info_language))
             LanguageCard(
-                selectedTag = selectedLanguageTag,
+                chosen = chosenLanguages,
                 onSelect = ::setLanguage,
             )
 
@@ -132,11 +128,13 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
             SectionHeader(stringResource(R.string.info_backends))
             ElevatedCard(Modifier.fillMaxWidth()) {
                 Column {
-                    LinkRow(
-                        title = "realme-ota",
-                        subtitle = stringResource(R.string.backend_realme_ota_summary),
-                        onClick = { open(URL_REALME_OTA) },
-                    )
+                    // Without a link, because the project has no public page.
+                    ListItem(
+                        supportingContent = { Text(stringResource(R.string.backend_realme_ota_summary)) },
+                        shapes = rowShapes(),
+                    ) {
+                        Text("realme-ota")
+                    }
                     HorizontalDivider()
                     LinkRow(
                         title = "danielspringer.at",
@@ -154,7 +152,7 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
                         Text(stringResource(R.string.app_version))
                     }
                     HorizontalDivider()
-                    UpdateRow(state = updateState, onCheck = ::checkForUpdate)
+                    UpdateRow(state = updateState, onCheck = vm::checkForUpdate)
                     HorizontalDivider()
                     LinkRow(
                         title = stringResource(R.string.source_code),
@@ -167,36 +165,59 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
         }
     }
 
-    showReleaseDialog?.let { release ->
-        AlertDialog(
-            onDismissRequest = { showReleaseDialog = null },
-            title = { Text(stringResource(R.string.info_new_version_available, release.latestTag)) },
-            text = {
-                Text(release.notes ?: stringResource(R.string.info_no_release_notes))
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    showReleaseDialog = null
-                    open(release.htmlUrl)
-                }) { Text(stringResource(R.string.info_open_release_page)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showReleaseDialog = null }) {
-                    Text(stringResource(R.string.dismiss))
-                }
-            },
+    val unread = (updateState as? UpdateUiState.Done)?.takeIf { it.isUnread }?.result
+    if (unread is UpdateChecker.Result.Newer) {
+        ReleasePageDialog(
+            title = stringResource(R.string.info_new_version_available, unread.latestTag),
+            text = unread.notes ?: stringResource(R.string.info_no_release_notes),
+            onOpen = { open(unread.htmlUrl) },
+            onClose = vm::closeDialog,
+        )
+    } else if (unread is UpdateChecker.Result.RateLimited) {
+        ReleasePageDialog(
+            title = stringResource(R.string.couldnt_check),
+            text = rateLimitText(unread),
+            onOpen = { open(URL_LATEST_RELEASE) },
+            onClose = vm::closeDialog,
         )
     }
 }
 
 @Composable
-private fun LanguageCard(selectedTag: String, onSelect: (String) -> Unit) {
+private fun ReleasePageDialog(title: String, text: String, onOpen: () -> Unit, onClose: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text(title) },
+        // Release notes can be longer than the screen.
+        text = { Text(text, Modifier.verticalScroll(rememberScrollState())) },
+        confirmButton = {
+            TextButton(onClick = {
+                onClose()
+                onOpen()
+            }) { Text(stringResource(R.string.info_open_release_page)) }
+        },
+        dismissButton = {
+            TextButton(onClick = onClose) { Text(stringResource(R.string.dismiss)) }
+        },
+    )
+}
+
+/** Names the time at which GitHub answers again, as the phone's clock shows it. */
+@Composable
+private fun rateLimitText(limit: UpdateChecker.Result.RateLimited): String {
+    val resetAt = limit.resetAt ?: return stringResource(R.string.info_rate_limited)
+    val time = DateFormat.getTimeFormat(LocalContext.current).format(Date(resetAt * 1000))
+    return stringResource(R.string.info_rate_limited_until, time)
+}
+
+@Composable
+private fun LanguageCard(chosen: LocaleList, onSelect: (String) -> Unit) {
     ElevatedCard(Modifier.fillMaxWidth()) {
         Column {
             languageOptions.forEachIndexed { index, option ->
                 LanguageRow(
                     option = option,
-                    selected = option.tag == selectedTag,
+                    selected = option.isChosen(chosen),
                     onClick = { onSelect(option.tag) },
                 )
                 if (index != languageOptions.lastIndex) HorizontalDivider()
@@ -229,9 +250,18 @@ private fun UpdateRow(state: UpdateUiState, onCheck: () -> Unit) {
     val (subtitle, subtitleColor) = when (state) {
         UpdateUiState.Idle -> stringResource(R.string.info_tap_to_check) to MaterialTheme.colorScheme.onSurfaceVariant
         UpdateUiState.Checking -> stringResource(R.string.checking) to MaterialTheme.colorScheme.onSurfaceVariant
-        is UpdateUiState.UpToDate -> stringResource(R.string.info_up_to_date) to MaterialTheme.colorScheme.primary
-        is UpdateUiState.Newer -> stringResource(R.string.info_new_version_short, state.latestTag) to MaterialTheme.colorScheme.primary
-        is UpdateUiState.Failed -> stringResource(R.string.info_check_failed, state.message) to MaterialTheme.colorScheme.error
+        is UpdateUiState.Done -> when (val result = state.result) {
+            is UpdateChecker.Result.UpToDate -> stringResource(R.string.info_up_to_date) to MaterialTheme.colorScheme.primary
+            is UpdateChecker.Result.Newer ->
+                stringResource(R.string.info_new_version_short, result.latestTag) to MaterialTheme.colorScheme.primary
+            is UpdateChecker.Result.RateLimited -> rateLimitText(result) to MaterialTheme.colorScheme.error
+            is UpdateChecker.Result.Failed -> {
+                val resources = LocalResources.current
+                val reason = result.trouble?.let(resources::troubleText)
+                    ?: stringResource(R.string.info_answer_unreadable)
+                stringResource(R.string.info_check_failed, reason) to MaterialTheme.colorScheme.error
+            }
+        }
     }
     ListItem(
         supportingContent = {

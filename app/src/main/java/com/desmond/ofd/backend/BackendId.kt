@@ -13,6 +13,13 @@ enum class BackendId {
 }
 
 /**
+ * Whether the build [versionName], e.g. `PLK110_17.0.2.301(CN01)`, is for the model [modelCode], e.g.
+ * `PLK110`. Every source is asked about that model only, but none is trusted to answer about it: a
+ * package for another model can leave the phone unusable.
+ */
+fun isForModel(versionName: String, modelCode: String): Boolean = versionName.startsWith("${modelCode}_")
+
+/**
  * Choose the winning backend from [candidates] — pairs of backend and the version it reported,
  * given in precedence order. Newest version wins; a tie falls to the earlier entry.
  *

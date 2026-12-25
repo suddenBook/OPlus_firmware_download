@@ -2,8 +2,11 @@ package com.desmond.ofd.diag
 
 import com.desmond.ofd.BuildConfig
 import com.desmond.ofd.http.withoutLocalAddress
+import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.URLDecoder
+import java.time.Instant
+import java.time.temporal.ChronoUnit
 
 /**
  * The copy-pasteable failure report.
@@ -13,13 +16,17 @@ import java.net.URLDecoder
  * Context, a client, a lambda, or anything that touches `android.os.Build` / `android.net.Uri`
  * (both are unmocked stubs on the JVM). Callers pass in already-read values instead.
  *
- * Rendering ends with [withoutLocalAddress], which is what keeps the phone's own address out of
- * reports that users paste into public issues.
+ * Rendering ends with [withoutPrivateParts], which is what keeps signed links and the phone's own
+ * address out of reports that users paste into public issues.
  */
 
 /** Device facts worth having in a bug report. */
+@Serializable
 data class DeviceDiagnostics(
+    /** `ro.product.name`, by which OPPO is asked, e.g. `CPH2797EEA`. */
     val model: String,
+    /** The bare code, by which catalogues list the model, e.g. `CPH2797`. */
+    val modelCode: String = model,
     val marketName: String? = null,
     /** `ro.build.display.id`, e.g. `PLK110_16.0.9.400(CN01)`. */
     val firmwareVersion: String? = null,
@@ -30,11 +37,18 @@ data class DeviceDiagnostics(
     val ruiVersion: Int = 0,
     val androidRelease: String = "",
     val sdkInt: Int = 0,
+    /** The region as the app understands it, or `-`. The next three are what it was read from. */
     val region: String = "",
+    /** `ro.vendor.oplus.regionmark`, e.g. `EUEX`. */
+    val regionMark: String? = null,
+    /** `ro.oplus.image.my_region.type`, e.g. `EUEX_all`. */
+    val regionType: String? = null,
+    /** `ro.build.oplus_nv_id`. */
     val nvId: String? = null,
 )
 
-/** One backend's outcome, already reduced to text by the caller that owns the string resources. */
+/** One backend's outcome. [detail] is what it found, or the technical reason why it found nothing. */
+@Serializable
 data class BackendDiagnostics(
     val label: String,
     val status: Status,
@@ -44,12 +58,17 @@ data class BackendDiagnostics(
 }
 
 /** Everything known at the end of a firmware check. */
+@Serializable
 data class CheckDiagnostics(
     val appVersion: String = BuildConfig.VERSION_NAME,
     val appVersionCode: Int = BuildConfig.VERSION_CODE,
+    /** When the sources had answered, in milliseconds since 1970. */
+    val checkedAt: Long? = null,
     val device: DeviceDiagnostics,
     val backends: List<BackendDiagnostics>,
     val winner: String? = null,
+    /** How the winner's build compares with the installed one. */
+    val relation: String? = null,
 )
 
 /** A check, plus what was being downloaded when it failed. */
@@ -80,19 +99,11 @@ fun redactSafUri(uri: String): String {
 fun hostOf(url: String): String? = url.toHttpUrlOrNull()?.host
 
 fun CheckDiagnostics.render(): String = buildString {
-    appendLine("OPlus Firmware $appVersion ($appVersionCode) — check details")
-    appendLine()
-    appendDevice(device)
-    appendLine()
-    appendBackends(backends, winner)
-}.let(::withoutLocalAddress)
+    appendCheck(this@render, title = "check details")
+}.let(::withoutPrivateParts)
 
 fun DownloadDiagnostics.render(error: String): String = buildString {
-    appendLine("OPlus Firmware ${check.appVersion} (${check.appVersionCode}) — download failure")
-    appendLine()
-    appendDevice(check.device)
-    appendLine()
-    appendBackends(check.backends, check.winner)
+    appendCheck(check, title = "download failure")
     appendLine()
     appendLine("Download")
     appendLine("  Source       $sourceLabel")
@@ -101,24 +112,37 @@ fun DownloadDiagnostics.render(error: String): String = buildString {
     appendLine()
     appendLine("Error")
     error.trim().lines().forEach { appendLine("  $it") }
-}.let(::withoutLocalAddress)
+}.let(::withoutPrivateParts)
+
+/** Of a link only the host stays, because the rest can hold a signature. */
+private fun withoutPrivateParts(report: String): String =
+    withoutLocalAddress(LINK.replace(report) { "${it.groupValues[1]}/…" })
+
+private val LINK = Regex("""(https?://[^/?#\s]+)[/?#]\S*""")
+
+private fun StringBuilder.appendCheck(check: CheckDiagnostics, title: String) {
+    appendLine("OPlus Firmware ${check.appVersion} (${check.appVersionCode}) — $title")
+    check.checkedAt?.let { appendLine("Checked at ${Instant.ofEpochMilli(it).truncatedTo(ChronoUnit.SECONDS)}") }
+    appendLine()
+    appendDevice(check.device)
+    appendLine()
+    appendLine("Backends")
+    val width = check.backends.maxOfOrNull { it.label.length } ?: 0
+    check.backends.forEach {
+        appendLine("  ${it.label.padEnd(width)}  ${it.status.name.padEnd(4)} ${it.detail}")
+    }
+    val relation = check.relation?.let { ", compared with the installed build: $it" }.orEmpty()
+    appendLine("  -> winner: ${check.winner ?: "none"}$relation")
+}
 
 private fun StringBuilder.appendDevice(device: DeviceDiagnostics) {
     appendLine("Device")
-    appendLine("  Model        ${device.model}${device.marketName?.let { "  ($it)" } ?: ""}")
+    appendLine("  Product      ${device.model}${device.marketName?.let { "  ($it)" } ?: ""}")
+    appendLine("  Model code   ${device.modelCode}")
     appendLine("  Firmware     ${device.firmwareVersion ?: "-"}")
     appendLine("  OTA build    ${device.otaBuild ?: "-"}")
     appendLine("  ColorOS      ${device.colorOsVersion ?: "-"}  (RUI ${device.ruiVersion})")
     appendLine("  Android      ${device.androidRelease} (SDK ${device.sdkInt})")
-    appendLine("  Region       ${device.region}")
+    appendLine("  Region       ${device.region}  (mark ${device.regionMark ?: "-"}, type ${device.regionType ?: "-"})")
     appendLine("  NV id        ${device.nvId ?: "-"}")
-}
-
-private fun StringBuilder.appendBackends(backends: List<BackendDiagnostics>, winner: String?) {
-    appendLine("Backends")
-    val width = backends.maxOfOrNull { it.label.length } ?: 0
-    backends.forEach {
-        appendLine("  ${it.label.padEnd(width)}  ${it.status.name.padEnd(4)} ${it.detail}")
-    }
-    appendLine("  -> winner: ${winner ?: "none"}")
 }

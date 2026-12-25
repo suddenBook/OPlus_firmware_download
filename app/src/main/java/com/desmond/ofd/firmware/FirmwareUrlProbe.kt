@@ -37,19 +37,18 @@ internal class FirmwareUrlProbe(
     suspend fun probe(
         url: String,
         expectedSize: Long = -1L,
-        tag: Any? = null,
         expectedMd5: String? = null,
         retryTransient: Boolean = true,
     ): FirmwareUrlProbeResult = withContext(Dispatchers.IO) {
         val startedAt = nanoTime()
-        var result = probeOnce(url, expectedSize, expectedMd5, tag)
+        var result = probeOnce(url, expectedSize, expectedMd5)
         if (retryTransient) {
             for (usual in RETRY_PAUSES) {
                 val wait = (result as? FirmwareUrlProbeResult.Failure)?.problem?.waitBeforeRetry(usual) ?: break
                 // Someone is waiting for this check. Timeouts must not add up to minutes.
                 if ((nanoTime() - startedAt).nanoseconds + wait > RETRY_LIMIT) break
                 pause(wait)
-                result = probeOnce(url, expectedSize, expectedMd5, tag)
+                result = probeOnce(url, expectedSize, expectedMd5)
             }
         }
         result
@@ -66,25 +65,20 @@ internal class FirmwareUrlProbe(
     }
 
     /** One pass from the gate to the CDN. A gate link that the CDN refuses is replaced once. */
-    private suspend fun probeOnce(
-        url: String,
-        expectedSize: Long,
-        expectedMd5: String?,
-        tag: Any?,
-    ): FirmwareUrlProbeResult {
-        val link = when (val gate = FirmwareDownloadGate.resolve(url, httpClient, tag)) {
+    private suspend fun probeOnce(url: String, expectedSize: Long, expectedMd5: String?): FirmwareUrlProbeResult {
+        val link = when (val gate = FirmwareDownloadGate.resolve(url, httpClient)) {
             is FirmwareDownloadGateResult.Success -> gate.resolvedUrl
             is FirmwareDownloadGateResult.Failure -> return FirmwareUrlProbeResult.Failure(gate.problem)
         }
-        val result = probeLink(link, expectedSize, expectedMd5, tag)
+        val result = probeLink(link, expectedSize, expectedMd5)
         if (!FirmwareDownloadGate.isOplusDownloadGate(url) || !result.isLinkRefused) return result
 
-        val freshLink = when (val gate = FirmwareDownloadGate.resolve(url, httpClient, tag)) {
+        val freshLink = when (val gate = FirmwareDownloadGate.resolve(url, httpClient)) {
             is FirmwareDownloadGateResult.Success -> gate.resolvedUrl
             is FirmwareDownloadGateResult.Failure -> return FirmwareUrlProbeResult.Failure(gate.problem)
         }
         // The gate hands out the same link for some minutes. The CDN has already refused that one.
-        return if (freshLink == link) result else probeLink(freshLink, expectedSize, expectedMd5, tag)
+        return if (freshLink == link) result else probeLink(freshLink, expectedSize, expectedMd5)
     }
 
     private val FirmwareUrlProbeResult.isLinkRefused: Boolean
@@ -98,14 +92,13 @@ internal class FirmwareUrlProbe(
         link: String,
         expectedSize: Long,
         expectedMd5: String?,
-        tag: Any?,
     ): FirmwareUrlProbeResult = try {
-        val (result, cdnUrl) = probeCdn(link, expectedSize, expectedMd5, tag)
+        val (result, cdnUrl) = probeCdn(link, expectedSize, expectedMd5)
         // Some CN full packages have left the manual bucket but still exist on the
         // automatic CDN. Keep the exact object path and signature, and verify that response
         // too. A second 404 ends the attempt; it must never become a successful size probe.
         val fallback = if (result.isPackageGone) automaticCdnFallback(cdnUrl) else null
-        if (fallback == null) result else probeCdn(fallback.toString(), expectedSize, expectedMd5, tag).first
+        if (fallback == null) result else probeCdn(fallback.toString(), expectedSize, expectedMd5).first
     } catch (e: IOException) {
         FirmwareUrlProbeResult.Failure(LinkProblem.Request(e.toTrouble()))
     } catch (_: IllegalArgumentException) {
@@ -119,17 +112,16 @@ internal class FirmwareUrlProbe(
         url: String,
         expectedSize: Long,
         expectedMd5: String?,
-        tag: Any?,
     ): Pair<FirmwareUrlProbeResult, HttpUrl> {
-        val builder = Request.Builder()
+        val request = Request.Builder()
             .url(url)
             .header("Range", "bytes=0-0")
             .header("Accept-Encoding", "identity")
             .header(FIRMWARE_ID_HEADER, FIRMWARE_ID_VALUE)
             .header("User-Agent", FIRMWARE_USER_AGENT)
             .header("Accept", "*/*")
-        if (tag != null) builder.tag(tag)
-        return httpClient.newCall(builder.build()).await().use { response ->
+            .build()
+        return httpClient.newCall(request).await().use { response ->
             parseResponse(response, expectedSize, expectedMd5) to response.request.url
         }
     }
@@ -176,6 +168,8 @@ internal class FirmwareUrlProbe(
             acceptsRanges = resp.code == 206,
             md5 = md5,
             resolvedUrl = resp.request.url.toString(),
+            // OPPO's CDNs set the date anew for each answer, also when the file comes from a cache.
+            serverTime = resp.headers.getDate("Date")?.time?.div(1000),
         )
     }
 
@@ -201,6 +195,8 @@ internal sealed interface FirmwareUrlProbeResult {
         val acceptsRanges: Boolean,
         val md5: String?,
         val resolvedUrl: String,
+        /** The time of the answer by the server's clock, in seconds since 1970. */
+        val serverTime: Long? = null,
     ) : FirmwareUrlProbeResult
 
     data class Failure(val problem: LinkProblem) : FirmwareUrlProbeResult
