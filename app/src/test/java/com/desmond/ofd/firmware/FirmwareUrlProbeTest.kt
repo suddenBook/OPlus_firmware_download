@@ -8,6 +8,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -24,6 +25,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.net.SocketTimeoutException
 import java.util.concurrent.Executors
 import kotlin.time.Duration
@@ -299,7 +301,7 @@ class FirmwareUrlProbeTest {
         val client = clientReturning { request ->
             when (++requests) {
                 1 -> response(request, 503)
-                2 -> throw SocketTimeoutException("timeout")
+                2 -> throw IOException("Connection reset")
                 else -> response(request, 206, headers = mapOf("Content-Range" to "bytes 0-0/$PLK110_SIZE"))
             }
         }
@@ -341,18 +343,29 @@ class FirmwareUrlProbeTest {
         }
     }
 
-    @Test fun timeouts_do_not_add_up_to_minutes() = runBlocking {
-        for ((timeout, expectedRequests) in listOf(5.seconds to 3, 15.seconds to 2, 30.seconds to 1)) {
+    @Test fun a_server_that_did_not_answer_in_time_is_not_asked_again() = runBlocking {
+        var requests = 0
+        val client = clientReturning { requests++; throw SocketTimeoutException("timeout") }
+        for (url in listOf(GATE_URL, MANUAL_URL)) {
+            requests = 0
+            assertEquals(LinkProblem.Request(RequestTrouble.Timeout), probeWith(client).probe(url, PLK110_SIZE).problem())
+            assertEquals(url, 1, requests)
+        }
+        assertEquals(emptyList<Duration>(), waits)
+    }
+
+    @Test fun slow_failures_do_not_add_up_to_minutes() = runBlocking {
+        for ((slowness, expectedRequests) in listOf(5.seconds to 3, 14.seconds to 2, 30.seconds to 1)) {
             var clock = 0L
             var requests = 0
-            val client = clientReturning {
+            val client = clientReturning { request ->
                 requests++
-                clock += timeout.inWholeNanoseconds
-                throw SocketTimeoutException("timeout")
+                clock += slowness.inWholeNanoseconds
+                response(request, 503)
             }
             val probe = FirmwareUrlProbe(client, pause = { clock += it.inWholeNanoseconds }, nanoTime = { clock })
-            assertEquals(LinkProblem.Request(RequestTrouble.Timeout), probe.probe(MANUAL_URL, PLK110_SIZE).problem())
-            assertEquals("timeouts of $timeout", expectedRequests, requests)
+            assertEquals(LinkProblem.Request(RequestTrouble.Http(503)), probe.probe(MANUAL_URL, PLK110_SIZE).problem())
+            assertEquals("answers after $slowness", expectedRequests, requests)
         }
     }
 
@@ -380,7 +393,7 @@ class FirmwareUrlProbeTest {
         val pausing = CompletableDeferred<Unit>()
         val probe = FirmwareUrlProbe(client, pause = { pausing.complete(Unit); awaitCancellation() })
         val check = launch { probe.probe(MANUAL_URL, PLK110_SIZE) }
-        pausing.await()
+        withTimeout(10.seconds) { pausing.await() }
         check.cancelAndJoin()
         assertEquals(1, requests)
     }

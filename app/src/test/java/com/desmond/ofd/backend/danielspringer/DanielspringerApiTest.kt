@@ -18,6 +18,7 @@ import okio.Buffer
 import okio.ForwardingSource
 import okio.buffer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -112,6 +113,16 @@ class DanielspringerApiTest {
         }
     }
 
+    @Test fun among_names_without_a_version_the_number_in_the_ota_version_decides() = runBlocking {
+        val newest = entry(version = "CPH2841_11_C.03", built = "2026-03-08T00:38:00", ota = "CPH2841_11.C.03_1030_202603080038")
+        val olderButBuiltLater =
+            entry(version = "CPH2841_11_A.18", built = "2026-05-06T19:59:00", ota = "CPH2841_11.A.18_0180_202605061959")
+        for (entries in listOf(listOf(newest, olderButBuiltLater), listOf(olderButBuiltLater, newest))) {
+            val site = apiReturning { json(it, answer(*entries.toTypedArray())) }
+            assertEquals("CPH2841_11_C.03", found(site.latest("CPH2841", SaleRegion("EU"))).version)
+        }
+    }
+
     @Test fun prefers_the_release_matching_our_region() = runBlocking {
         val body = multiRegionJson()
         val result = apiReturning { json(it, body) }.latest("CPH2747", SaleRegion("EU"))
@@ -138,7 +149,7 @@ class DanielspringerApiTest {
         }
     }
 
-    @Test fun one_entry_that_cannot_be_read_does_not_spoil_the_others() = runBlocking {
+    @Test fun one_entry_that_cannot_be_read_does_not_spoil_the_others_but_is_not_passed_over_silently() = runBlocking {
         val needed = """"model":"CPH2841","region":"EU","version":"CPH2841_17.0.9.900(EX01)","source_url":"https://example.org/a.zip""""
         for (broken in listOf(
             "null", "42", "[]", "{}",
@@ -148,13 +159,40 @@ class DanielspringerApiTest {
             "{${needed.replace("\"https://example.org/a.zip\"", "\"\"")}}",
             "{${needed.replace("\"EU\"", "null")}}",
             "{${needed.replace("\"EU\"", "\"\"")}}",
-            "{$needed,\"size\":\"unknown\"}",
+            "{${needed.replace("\"CPH2841\"", "null")}}",
         )) {
             for (body in listOf(answer(broken, entry()), answer(entry(), broken))) {
-                val release = found(apiReturning { json(it, body) }.latest("CPH2841", SaleRegion("EU")))
-                assertEquals(body, "CPH2841_17.0.0.101(EX01)", release.version)
+                val result = apiReturning { json(it, body) }.latest("CPH2841", SaleRegion("EU"))
+                assertEquals(body, "CPH2841_17.0.0.101(EX01)", found(result).version)
+                assertTrue("It could be a newer build: $body", (result as DanielspringerApiResult.Found).isIncomplete)
             }
         }
+        // Such an entry does not matter if it says itself that it is for another region or no newer.
+        for (irrelevant in listOf(
+            needed.replace("https://example.org/a.zip", "").replace("\"EU\"", "\"TW\""),
+            needed.replace("https://example.org/a.zip", "").replace("17.0.9.900", "17.0.0.101"),
+            needed.replace("https://example.org/a.zip", "").replace("17.0.9.900", "16.0.9.900"),
+        )) {
+            val body = answer(entry(), "{$irrelevant}")
+            val result = apiReturning { json(it, body) }.latest("CPH2841", SaleRegion("EU"))
+            assertEquals(body, "CPH2841_17.0.0.101(EX01)", found(result).version)
+            assertFalse(body, (result as DanielspringerApiResult.Found).isIncomplete)
+        }
+    }
+
+    @Test fun an_optional_fact_that_cannot_be_read_counts_as_missing() = runBlocking {
+        val needed = """"model":"CPH2841","region":"EU","version":"CPH2841_17.0.9.900(EX01)","source_url":"https://example.org/a.zip""""
+        val bare = DanielspringerRelease("EU", "CPH2841", "CPH2841_17.0.9.900(EX01)", sourceUrl = "https://example.org/a.zip")
+        for (fact in listOf("ota_version", "build_timestamp", "security_patch", "size", "md5")) {
+            for (unreadable in listOf("{}", "[]", "null", "\"\"")) {
+                val body = answer(entry(), "{$needed,\"$fact\":$unreadable}")
+                val result = apiReturning { json(it, body) }.latest("CPH2841", SaleRegion("EU"))
+                assertEquals(body, DanielspringerApiResult.Found(bare), result)
+            }
+        }
+        val body = answer(entry(), """{$needed,"size":"9.4 GB","md5":"9d3a6e1fb2753dda399ae165d06824ab"}""")
+        val result = apiReturning { json(it, body) }.latest("CPH2841", SaleRegion("EU"))
+        assertEquals(DanielspringerApiResult.Found(bare.copy(md5 = "9d3a6e1fb2753dda399ae165d06824ab")), result)
     }
 
     @Test fun a_build_without_its_optional_facts_is_still_offered() = runBlocking {
@@ -212,7 +250,6 @@ class DanielspringerApiTest {
 
     @Test fun trouble_that_may_pass_is_retried_once_after_a_short_pause() = runBlocking {
         val passing = listOf<(Request) -> Response>(
-            { throw SocketTimeoutException("timeout") },
             { throw IOException("Connection reset") },
             { throw UnknownHostException("roms.danielspringer.at") },
         ) + listOf(408, 500, 502, 503).map { code -> { req: Request -> json(req, "", code) } }
@@ -224,6 +261,14 @@ class DanielspringerApiTest {
             assertEquals(2, requests)
             assertEquals(listOf(2.seconds), pauses)
         }
+    }
+
+    @Test fun a_site_that_did_not_answer_in_time_is_not_asked_again() = runBlocking {
+        var requests = 0
+        val site = apiReturning { requests++; throw SocketTimeoutException("timeout") }
+        assertFailed(DanielspringerLookup.RequestFailed(RequestTrouble.Timeout), site.latest("PLK110", SaleRegion.CHINA))
+        assertEquals(1, requests)
+        assertEquals(emptyList<Duration>(), pauses)
     }
 
     @Test fun a_second_failure_in_a_row_is_final() = runBlocking {
@@ -281,8 +326,10 @@ class DanielspringerApiTest {
             assertFailed(DanielspringerLookup.RequestFailed(RequestTrouble.Http(code, retryAfter)), refusal)
 
             clock += silence - 1.seconds
-            assertEquals("the refusal is repeated", refusal, site.latest("PLK110", SaleRegion.CHINA))
-            assertEquals("it holds for every model", refusal, site.latest("CPH2797", SaleRegion("TW")))
+            // It is repeated with the time that is left, and holds for every model.
+            val rest = DanielspringerLookup.RequestFailed(RequestTrouble.Http(code, retryAfterSeconds = 1))
+            assertFailed(rest, site.latest("PLK110", SaleRegion.CHINA))
+            assertFailed(rest, site.latest("CPH2797", SaleRegion("TW")))
             assertEquals("requests within $silence of HTTP $code", 1, requests)
 
             clock += 1.seconds

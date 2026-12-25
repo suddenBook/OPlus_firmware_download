@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -17,6 +18,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.desmond.ofd.R
 import com.desmond.ofd.backend.BackendId
+import com.desmond.ofd.backend.BuildVersion
 import com.desmond.ofd.backend.VersionRelation
 import com.desmond.ofd.backend.danielspringer.DanielspringerLookup
 import com.desmond.ofd.backend.danielspringer.DanielspringerSource
@@ -73,7 +75,7 @@ import kotlin.time.Duration.Companion.seconds
 sealed interface DownloadStart {
     data class Started(val id: String) : DownloadStart
     data object AlreadyRunning : DownloadStart
-    data class Failed(val reason: String) : DownloadStart
+    data object Failed : DownloadStart
 }
 
 /** What became of the last tap on Copy URL. */
@@ -125,14 +127,19 @@ sealed interface HomeUiState {
         /** The build that the user can download. Going back to an older one is not on offer. */
         val offer: BackendOutcome.Success? get() = winnerOutcome.takeIf { relation != VersionRelation.OLDER }
 
-        /** Every source has left open whether there is firmware to download, so the check itself has failed. */
+        /**
+         * Every source has left open whether there is firmware to download, and none has named a newer
+         * build, so the check itself has failed.
+         */
         val isInconclusive: Boolean
-            get() = outcomes().all { (_, outcome) -> outcome is BackendOutcome.Failure && outcome.reason.leavesOpen }
+            get() = outOfReach == null &&
+                outcomes().all { (_, outcome) -> outcome is BackendOutcome.Failure && outcome.reason.leavesOpen }
 
         /** A source has left open what it has, so there can be newer firmware than the user gets to see. */
         val isIncomplete: Boolean
             get() = outcomes().any { (_, outcome) ->
-                outcome is BackendOutcome.Failure && outcome.reason.leavesOpen && outcome.offeredVersion == null
+                outcome.isIncomplete ||
+                    outcome is BackendOutcome.Failure && outcome.reason.leavesOpen && outcome.offered == null
             }
 
         /** Backends in display order, paired with their outcome. */
@@ -149,8 +156,8 @@ sealed interface HomeUiState {
 class HomeViewModel internal constructor(
     application: Application,
     private val savedState: SavedStateHandle,
-    private val realmeOtaSource: RealmeOtaSource = RealmeOtaSource(),
-    private val danielspringerSource: DanielspringerSource = DanielspringerSource(),
+    internal val realmeOtaSource: RealmeOtaSource = REALME_OTA,
+    internal val danielspringerSource: DanielspringerSource = DANIELSPRINGER,
     private val getSnapshot: () -> DeviceSnapshot = { DeviceProps.snapshot(useShellFallback = true) },
     private val enqueueDownload: (Application, DownloadParams) -> String? = { app, params ->
         DownloadCoordinator.get(app).start(params)
@@ -274,7 +281,8 @@ class HomeViewModel internal constructor(
                 ?.let { DownloadStart.Started(it) }
                 ?: DownloadStart.AlreadyRunning
         } catch (e: RuntimeException) {
-            DownloadStart.Failed(e.message ?: "could not start the download service")
+            Log.w("OFD-DL", "cannot start the download", e)
+            DownloadStart.Failed
         }
     }
 
@@ -347,7 +355,8 @@ class HomeViewModel internal constructor(
                 },
                 detail = when (outcome) {
                     is BackendOutcome.Success ->
-                        "${outcome.versionName}, ${outcome.sizeBytes} bytes, md5 ${outcome.md5 ?: "-"}"
+                        "${outcome.version.inFull()}, ${outcome.sizeBytes} bytes, md5 ${outcome.md5 ?: "-"}" +
+                            if (outcome.isIncomplete) ", other entries unreadable" else ""
                     is BackendOutcome.Failure -> outcome.technicalDetail()
                 },
             )
@@ -389,8 +398,8 @@ class HomeViewModel internal constructor(
         val snapshot = readAutoSnapshot()
         if (snapshot.brand == Brand.Other && snapshot.otaVersion.isNullOrBlank()) return HomeUiState.UnsupportedDevice
         val (realme, springer) = coroutineScope {
-            val realmeDeferred = async { answerOf { realmeOtaOutcome(snapshot) } }
-            val springerDeferred = async { answerOf { danielspringerOutcome(snapshot) } }
+            val realmeDeferred = async { answerOf { onOffer -> realmeOtaOutcome(snapshot, onOffer) } }
+            val springerDeferred = async { answerOf { onOffer -> danielspringerOutcome(snapshot, onOffer) } }
             realmeDeferred.await() to springerDeferred.await()
         }
         return checkResult(snapshot, System.currentTimeMillis(), realme, springer)
@@ -398,19 +407,22 @@ class HomeViewModel internal constructor(
 
     /**
      * What one source has, or why it has nothing. Whatever goes wrong becomes the reason in its row,
-     * because an exception would also end the question to the other source, or even the app.
+     * because an exception would also end the question to the other source, or even the app. A build
+     * that the source has named by then is kept, because the user should learn that it exists.
      *
      * The source does its work outside of the check. Some of it cannot be interrupted, such as
      * reading an answer that stops in the middle, and nobody should have to wait for that.
      */
-    private suspend fun answerOf(ask: suspend () -> BackendOutcome): BackendOutcome {
-        val answer = viewModelScope.async { ask() }
+    private suspend fun answerOf(ask: suspend (onOffer: (BuildVersion) -> Unit) -> BackendOutcome): BackendOutcome {
+        var offered: BuildVersion? = null
+        val answer = viewModelScope.async { ask { offered = it } }
         return try {
-            withTimeoutOrNull(sourceTimeLimit) { answer.await() } ?: BackendOutcome.Failure(FailureReason.TookTooLong)
+            withTimeoutOrNull(sourceTimeLimit) { answer.await() }
+                ?: BackendOutcome.Failure(FailureReason.TookTooLong, offered)
         } catch (t: Throwable) {
             // Goes on only if the check was not cancelled. A source can run into a cancellation of its own.
             currentCoroutineContext().ensureActive()
-            BackendOutcome.Failure(FailureReason.Unexpected("${t::class.simpleName}: ${t.message}"))
+            BackendOutcome.Failure(FailureReason.Unexpected("${t::class.simpleName}: ${t.message}"), offered)
         } finally {
             answer.cancel()
         }
@@ -425,8 +437,8 @@ class HomeViewModel internal constructor(
         return withContext(Dispatchers.IO) { getSnapshot() }
     }
 
-    private suspend fun realmeOtaOutcome(snapshot: DeviceSnapshot): BackendOutcome =
-        when (val lookup = realmeOtaSource.latest(snapshot)) {
+    private suspend fun realmeOtaOutcome(snapshot: DeviceSnapshot, onOffer: (BuildVersion) -> Unit): BackendOutcome =
+        when (val lookup = realmeOtaSource.latest(snapshot, onOffer)) {
             is RealmeOtaLookup.Found -> BackendOutcome.Success(
                 versionName = lookup.versionName,
                 realOtaVersion = lookup.realOtaVersion,
@@ -438,13 +450,13 @@ class HomeViewModel internal constructor(
                 expiresAtEpochSeconds = lookup.expiresAtEpochSeconds,
             )
             is RealmeOtaLookup.Failed ->
-                BackendOutcome.Failure(FailureReason.RealmeOta(lookup.problem), lookup.offeredVersion)
+                BackendOutcome.Failure(FailureReason.RealmeOta(lookup.problem), lookup.offered)
         }
 
-    private suspend fun danielspringerOutcome(snapshot: DeviceSnapshot): BackendOutcome {
+    private suspend fun danielspringerOutcome(snapshot: DeviceSnapshot, onOffer: (BuildVersion) -> Unit): BackendOutcome {
         val model = snapshot.modelCode
         if (model.isBlank() || model == Build.UNKNOWN) return BackendOutcome.Failure(FailureReason.ModelUnreadable)
-        return when (val lookup = danielspringerSource.latest(model, snapshot.saleRegion)) {
+        return when (val lookup = danielspringerSource.latest(model, snapshot.saleRegion, onOffer)) {
             is DanielspringerLookup.Found -> BackendOutcome.Success(
                 versionName = lookup.versionName,
                 realOtaVersion = lookup.realOtaVersion,
@@ -454,15 +466,19 @@ class HomeViewModel internal constructor(
                 md5 = lookup.md5,
                 securityPatch = lookup.securityPatch,
                 expiresAtEpochSeconds = lookup.expiresAtEpochSeconds,
+                isIncomplete = lookup.isIncomplete,
             )
-            is DanielspringerLookup.Failed -> BackendOutcome.Failure(
-                FailureReason.Danielspringer(lookup),
-                (lookup as? DanielspringerLookup.LinkUnverified)?.offeredVersion,
-            )
+            is DanielspringerLookup.LinkUnverified ->
+                BackendOutcome.Failure(FailureReason.Danielspringer(lookup), lookup.offered, lookup.isIncomplete)
+            is DanielspringerLookup.Failed -> BackendOutcome.Failure(FailureReason.Danielspringer(lookup))
         }
     }
 
     companion object {
+        /** The sources outlive the screen, because they remember which server wants to be left alone. */
+        private val REALME_OTA by lazy { RealmeOtaSource() }
+        private val DANIELSPRINGER by lazy { DanielspringerSource() }
+
         private const val PENDING_DOWNLOAD = "pendingDownload"
         private val JSON = Json { encodeDefaults = true }
 

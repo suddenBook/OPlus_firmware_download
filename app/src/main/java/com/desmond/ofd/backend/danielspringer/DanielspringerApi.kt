@@ -1,8 +1,11 @@
 package com.desmond.ofd.backend.danielspringer
 
+import com.desmond.ofd.backend.BuildVersion
+import com.desmond.ofd.backend.VersionRelation
 import com.desmond.ofd.backend.VersionResolver
 import com.desmond.ofd.device.SaleRegion
 import com.desmond.ofd.http.BROWSER_USER_AGENT
+import com.desmond.ofd.http.LastRefusal
 import com.desmond.ofd.http.RequestTrouble
 import com.desmond.ofd.http.await
 import com.desmond.ofd.http.isTransient
@@ -10,11 +13,12 @@ import com.desmond.ofd.http.toTrouble
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -23,12 +27,9 @@ import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.time.Duration
-import kotlin.time.Duration.Companion.hours
-import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 /** One entry from `GET /api/ota.php`. Only the fields without a default are needed for an offer. */
-@Serializable
 data class DanielspringerRelease(
     /** Site region label, e.g. `CN`, `EU`, `GLO` or `TW`; see [SaleRegion]. */
     val region: String,
@@ -36,18 +37,20 @@ data class DanielspringerRelease(
     val model: String,
     /** Comparable display version, e.g. `PLK110_16.0.9.400(CN01)`. */
     val version: String,
-    @SerialName("ota_version") val otaVersion: String? = null,
+    val otaVersion: String? = null,
     /** When the vendor made the build, e.g. `2026-11-25T05:53:00`, so later ones sort higher as text. */
-    @SerialName("build_timestamp") val buildTimestamp: String? = null,
-    @SerialName("security_patch") val securityPatch: String? = null,
+    val buildTimestamp: String? = null,
+    val securityPatch: String? = null,
     /**
      * Unresolved source URL from the site's catalog — in practice an OPPO `/downloadCheck` gate, or
      * a direct link for a few builds. The API does not resolve redirects or mint temporary links.
      */
-    @SerialName("source_url") val sourceUrl: String,
-    @SerialName("size") val sizeBytes: Long? = null,
+    val sourceUrl: String,
+    val sizeBytes: Long? = null,
     val md5: String? = null,
-)
+) {
+    val build: BuildVersion get() = BuildVersion(version, otaVersion)
+}
 
 /** The entries are read one by one, so that a malformed one costs only itself. */
 @Serializable
@@ -55,7 +58,8 @@ private data class DanielspringerApiResponse(val releases: List<JsonElement>)
 
 /** The newest build the catalog has for a phone, or why there is none. */
 sealed interface DanielspringerApiResult {
-    data class Found(val release: DanielspringerRelease) : DanielspringerApiResult
+    /** [isIncomplete] if the catalog also has an entry that the app cannot read and that may be newer. */
+    data class Found(val release: DanielspringerRelease, val isIncomplete: Boolean = false) : DanielspringerApiResult
     data class Failed(val reason: DanielspringerLookup.Failed) : DanielspringerApiResult
 }
 
@@ -84,16 +88,8 @@ internal class DanielspringerApi(
 
     private val cache = ConcurrentHashMap<String, SavedAnswer>()
 
-    /**
-     * The site's last 403 or 429. It is meant for the phone's address and so holds for every model.
-     * For [lifetimeMillis] the app repeats it instead of asking again.
-     */
-    private class Refusal(val answer: Fetched.Failed, val savedAt: Long, val lifetimeMillis: Long)
-
-    @Volatile private var refusal: Refusal? = null
-
-    /** Whether something saved at [savedAt] still holds. A clock that was set back ends it rather than prolong it. */
-    private fun isCurrent(savedAt: Long, lifetimeMillis: Long): Boolean = now() - savedAt in 0 until lifetimeMillis
+    /** The site's last 403 or 429. */
+    private val refusal = LastRefusal(now)
 
     /**
      * Newest release of [model] for exactly [region]. Every build of the model is asked for. The
@@ -112,14 +108,15 @@ internal class DanielspringerApi(
 
     private fun newest(entries: List<JsonElement>, model: String, region: SaleRegion): DanielspringerApiResult {
         val readable = entries.mapNotNull(::parseEntry)
+        val unreadable = entries.filter { parseEntry(it) == null }
         val releases = readable.filter { it.model.equals(model, ignoreCase = true) }
         val best = releases.filter { it.region == region.code }.maxWithOrNull(OLDEST_FIRST)
-        if (best != null) return DanielspringerApiResult.Found(best)
+        if (best != null) return DanielspringerApiResult.Found(best, isIncomplete = unreadable.any { mayBeNewer(it, best) })
         return DanielspringerApiResult.Failed(
             when {
                 // The build for this phone may be among those that could not be read.
-                readable.size < entries.size -> DanielspringerLookup.UnreadableAnswer(
-                    "${entries.size - readable.size} of ${entries.size} entries unreadable",
+                unreadable.isNotEmpty() -> DanielspringerLookup.UnreadableAnswer(
+                    "${unreadable.size} of ${entries.size} entries unreadable",
                 )
                 releases.isEmpty() -> DanielspringerLookup.ModelNotListed
                 else -> DanielspringerLookup.OtherRegionsOnly(releases.map { SaleRegion(it.region) }.distinct())
@@ -127,10 +124,31 @@ internal class DanielspringerApi(
         )
     }
 
-    /** Null when the entry lacks something that an offer needs, or has a value that the app cannot read. */
-    private fun parseEntry(entry: JsonElement): DanielspringerRelease? =
-        runCatching { json.decodeFromJsonElement<DanielspringerRelease>(entry) }.getOrNull()
-            ?.takeIf { listOf(it.model, it.region, it.version, it.sourceUrl).none(String::isBlank) }
+    /** Null when the app cannot read something that an offer needs. Any other fact that it cannot read counts as missing. */
+    private fun parseEntry(entry: JsonElement): DanielspringerRelease? = DanielspringerRelease(
+        region = entry.text("region") ?: return null,
+        model = entry.text("model") ?: return null,
+        version = entry.text("version") ?: return null,
+        otaVersion = entry.text("ota_version"),
+        buildTimestamp = entry.text("build_timestamp"),
+        securityPatch = entry.text("security_patch"),
+        sourceUrl = entry.text("source_url") ?: return null,
+        sizeBytes = entry.text("size")?.toLongOrNull(),
+        md5 = entry.text("md5"),
+    )
+
+    /** Whether an entry that cannot be read may stand for a newer build than [best], going by what can be read of it. */
+    private fun mayBeNewer(entry: JsonElement, best: DanielspringerRelease): Boolean {
+        if ((entry.text("region") ?: best.region) != best.region) return false
+        val version = entry.text("version") ?: return true
+        return when (VersionResolver.relation(BuildVersion(version, entry.text("ota_version")), best.build)) {
+            VersionRelation.NEWER, VersionRelation.UNKNOWN -> true
+            VersionRelation.SAME, VersionRelation.OLDER -> false
+        }
+    }
+
+    private fun JsonElement.text(name: String): String? =
+        ((this as? JsonObject)?.get(name) as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
 
     private sealed interface Fetched {
         class Entries(val entries: List<JsonElement>) : Fetched
@@ -141,13 +159,12 @@ internal class DanielspringerApi(
 
     /**
      * What the site said last while that still holds, else a new answer. Trouble that may pass gets a
-     * second attempt.
+     * second attempt, except a timeout.
      */
     private suspend fun fetch(path: String): Fetched {
-        cache[path]?.let { if (isCurrent(it.savedAt, it.lifetimeMillis)) return it.answer }
-        refusal?.let { if (isCurrent(it.savedAt, it.lifetimeMillis)) return it.answer }
-        // Dropped for good, because a clock that is set back could make it hold again.
-        refusal = null
+        // A clock that was set back ends the life of an answer rather than prolong it.
+        cache[path]?.let { if (now() - it.savedAt in 0 until it.lifetimeMillis) return it.answer }
+        refusal.current()?.let { return Fetched.Failed(DanielspringerLookup.RequestFailed(it)) }
         val first = fetchOnce(path)
         pause((first as? Fetched.Failed)?.retryPause ?: return first)
         return fetchOnce(path)
@@ -176,14 +193,10 @@ internal class DanielspringerApi(
 
                     else -> {
                         val trouble = resp.toTrouble()
+                        if (resp.code == 403 || resp.code == 429) refusal.note(trouble)
                         // OkHttp repeats a 408, and a 503 that allows it, at once by itself. That was the retry.
                         val wait = if (resp.priorResponse?.code in setOf(408, 503)) null else retryPause(trouble)
-                        val failed = Fetched.Failed(DanielspringerLookup.RequestFailed(trouble), wait)
-                        if (resp.code == 403 || resp.code == 429) {
-                            val silence = minOf(trouble.retryAfterSeconds?.seconds ?: USUAL_SILENCE, LONGEST_SILENCE)
-                            refusal = Refusal(failed, savedAt = now(), lifetimeMillis = silence.inWholeMilliseconds)
-                        }
-                        failed
+                        Fetched.Failed(DanielspringerLookup.RequestFailed(trouble), wait)
                     }
                 }
             }
@@ -205,11 +218,12 @@ internal class DanielspringerApi(
 
     /**
      * The wait before asking again, or null when the trouble will not pass within the time a check
-     * may take. A 403 or 429 is final: the site answers persistence by blocking the phone's address.
+     * may take. A timeout has used up most of that time. A 403 or 429 is final: the site answers
+     * persistence by blocking the phone's address.
      */
     private fun retryPause(trouble: RequestTrouble): Duration? {
         val http = trouble as? RequestTrouble.Http
-        if (!trouble.isTransient || http?.code == 429) return null
+        if (!trouble.isTransient || trouble == RequestTrouble.Timeout || http?.code == 429) return null
         val asked = http?.retryAfterSeconds?.seconds ?: return RETRY_PAUSE
         return maxOf(RETRY_PAUSE, asked).takeIf { it <= MAX_RETRY_PAUSE }
     }
@@ -220,18 +234,16 @@ internal class DanielspringerApi(
         const val DEFAULT_BASE_URL = "https://roms.danielspringer.at"
 
         private val OLDEST_FIRST =
-            Comparator<DanielspringerRelease> { a, b -> VersionResolver.compare(a.version, b.version) }
+            Comparator<DanielspringerRelease> { a, b -> VersionResolver.compare(a.build, b.build) }
                 .thenBy { it.buildTimestamp }
 
         private val RETRY_PAUSE = 2.seconds
         private val MAX_RETRY_PAUSE = 10.seconds
 
-        /** How long a refusal holds when the site names no time, and at most. */
-        private val USUAL_SILENCE = 5.minutes
-        private val LONGEST_SILENCE = 1.hours
-
-        /** The limit is on the whole call, because realme-ota's result waits for both attempts. */
+        /** The limit is on the whole call, because realme-ota's result waits for it. */
         private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
             .callTimeout(15, TimeUnit.SECONDS)
             .build()
     }

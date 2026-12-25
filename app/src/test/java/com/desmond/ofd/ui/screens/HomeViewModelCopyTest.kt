@@ -74,6 +74,19 @@ class HomeViewModelCopyTest {
         assertTrue((viewModel.linkCopy.value as LinkCopy.Copied).expiresAt != null)
     }
 
+    @Test fun behind_a_gate_the_link_is_copied_that_the_gate_hands_out_now() {
+        val fresh = "https://cdn.test/component-ota/firmware.zip?Expires=1798107530"
+        serve = {
+            if (requests.get() == 1) it.code(302).header("Location", fresh)
+            else it.code(206).header("Content-Range", "bytes 0-0/$OFFERED_SIZE").header("Date", "Thu, 24 Dec 2026 10:11:50 GMT")
+        }
+        // Outside of the app the gate gives nothing, and the link of the check may have expired since.
+        val gate = FirmwareSource.Gate("https://component-ota-eu.allawnos.com/downloadCheck?id=6b062dbb350d39017fff54c8")
+        val viewModel = copy(build(gate, checkedLink = "https://cdn.test/component-ota/firmware.zip?Expires=1798100000"))
+        assertEquals(fresh, clipboard.primaryClip?.getItemAt(0)?.text)
+        assertTrue((viewModel.linkCopy.value as LinkCopy.Copied).expiresAt != null)
+    }
+
     @Test fun a_link_that_cannot_be_copied_gives_its_reason() {
         serve = { it.code(404) }
         assertEquals(LinkCopy.Failed(LinkProblem.PackageGone), copy("https://cdn.test/firmware.zip").linkCopy.value)
@@ -128,9 +141,11 @@ class HomeViewModelCopyTest {
         assertNull(clipboard.primaryClip)
     }
 
-    private fun copy(link: String): HomeViewModel {
+    private fun copy(link: String): HomeViewModel = copy(build(link))
+
+    private fun copy(build: BackendOutcome.Success): HomeViewModel {
         val viewModel = viewModel()
-        viewModel.copyLink(build(link))
+        viewModel.copyLink(build)
         waitUntil { viewModel.linkCopy.value !in listOf(LinkCopy.None, LinkCopy.Working) }
         return viewModel
     }
@@ -151,8 +166,10 @@ class HomeViewModelCopyTest {
         }.build()),
     )
 
-    private fun build(link: String) =
-        BackendOutcome.Success("CPH2797_17.0.2.300(EX01)", FirmwareSource.Direct(link), link, OFFERED_SIZE, OFFERED_MD5)
+    private fun build(link: String) = build(FirmwareSource.Direct(link), checkedLink = link)
+
+    private fun build(source: FirmwareSource, checkedLink: String) =
+        BackendOutcome.Success("CPH2797_17.0.2.300(EX01)", source, checkedLink, OFFERED_SIZE, OFFERED_MD5)
 
     private fun waitUntil(isSo: () -> Boolean) {
         val deadline = System.nanoTime() + 20_000_000_000

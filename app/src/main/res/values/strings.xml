@@ -7,7 +7,7 @@
 
     <string name="download_started">Download started</string>
     <string name="download_already_in_progress">This firmware is already being downloaded. Open the Downloads tab to track it.</string>
-    <string name="download_link_failed">Couldn\'t start download: %1$s</string>
+    <string name="download_start_failed">The download could not be started. Try again.</string>
     <string name="download_choice_lost">The app was restarted and no longer knows which firmware you chose. Check again, then tap Download.</string>
     <string name="file_picker_missing">The file picker could not be opened. Make sure that the system\'s Files app is enabled.</string>
     <string name="save_location_permission_failed">Couldn\'t keep access to that save location. Choose another folder or file provider.</string>
@@ -15,6 +15,7 @@
     <string name="detected_device">Detected device</string>
     <string name="installed_version">Installed: %1$s</string>
     <string name="device_region">Region: %1$s</string>
+    <string name="region_north_america">North America</string>
     <string name="unknown_value">unknown</string>
     <string name="checking">Checking…</string>
     <string name="check_for_firmware">Check for firmware</string>
@@ -28,10 +29,10 @@
     <string name="already_installed">This version is already installed.</string>
     <string name="not_comparable_with_installed">This version could not be compared with the installed one. Make sure that it is newer before you install it.</string>
     <string name="nothing_newer">No newer firmware found</string>
-    <string name="newest_is_older">The newest available build is %1$s. It is older than the installed one.</string>
+    <string name="newest_is_older">The newest available version is %1$s. It is older than the installed one.</string>
     <string name="newer_out_of_reach">This app cannot offer the newer version %1$s. The reason is given below.</string>
     <string name="newer_exists">Newer firmware exists</string>
-    <string name="result_incomplete">One source could not be checked, so this result is incomplete.</string>
+    <string name="result_incomplete">Not every source could be fully checked, so this result is incomplete.</string>
     <string name="download_with_size">Download (%1$s)</string>
     <string name="download_url">Download URL</string>
     <string name="copy_url">Copy URL</string>
@@ -48,11 +49,12 @@
     <string name="backend_same_version">%1$s, same version</string>
     <string name="backend_same_version_other_file">%1$s, same version but a different file</string>
     <string name="backend_not_comparable">%1$s, cannot be compared</string>
+    <string name="backend_lists_unreadable">This source also lists something that the app cannot read.</string>
     <string name="backend_label_danielspringer">danielspringer.at</string>
     <string name="backend_label_realme_ota">realme-ota</string>
     <string name="backend_error_about_build">%1$s: %2$s</string>
     <string name="backend_error_region_unreadable">The region of this device\'s firmware could not be read, so this source was not asked.</string>
-    <string name="backend_error_region_code_unreadable">The region or the NV ID of this device could not be read, so this source was not asked.</string>
+    <string name="backend_error_region_code_unreadable">The region of this device or OPPO\'s number for that region could not be read, so this source was not asked.</string>
     <string name="backend_error_version_unreadable">The OTA version of this device could not be read, so this source was not asked.</string>
     <string name="backend_error_model_unreadable">The model of this device could not be read, so this source was not asked.</string>
     <string name="backend_error_offline">The server could not be reached. Check the internet connection and try again.</string>
@@ -68,10 +70,10 @@
     <string name="backend_error_no_package">OPPO offered no package for this device.</string>
     <string name="backend_error_oppo_refused">OPPO refused the request: %1$s</string>
     <string name="backend_error_oppo_error">OPPO\'s update server reported error %1$d. Copy the diagnostics to report it.</string>
-    <string name="backend_error_other_region">OPPO offered a build for another region, which is not meant for this device.</string>
-    <string name="backend_error_region_unconfirmed">OPPO did not say which region its build is for, so it is not offered.</string>
-    <string name="backend_error_gka_required">OPPO gives this build only to the device\'s own system update. Look for it in the system settings.</string>
-    <string name="backend_error_no_link">OPPO named a build but gave no download link.</string>
+    <string name="backend_error_other_region">OPPO offered a version for another region, which is not meant for this device.</string>
+    <string name="backend_error_region_unconfirmed">OPPO did not say which region its version is for, so it is not offered.</string>
+    <string name="backend_error_gka_required">OPPO gives this version only to the device\'s own system update. Look for it in the system settings.</string>
+    <string name="backend_error_no_link">OPPO named a version but gave no download link.</string>
     <string name="backend_error_download_link_unverified">The download link could not be checked. %1$s</string>
     <string name="backend_error_antileech_rejected">OPPO\'s download server did not accept this app (code %1$s). A newer version of the app may help.</string>
     <string name="backend_error_package_gone">The download server no longer has this package.</string>
@@ -81,9 +83,9 @@
     <string name="backend_error_wrong_checksum">The file behind the download link has the wrong MD5.</string>
     <string name="backend_error_model_not_in_catalog">The catalog does not list the model %1$s.</string>
     <string name="backend_error_other_regions_only">The catalog lists %1$s only for other regions (%2$s), not for this device\'s region (%3$s).</string>
-    <string name="backend_error_us_carrier">The catalog\'s North America (NA) build of %1$s is only for phones that were not sold by a carrier, and this device does not identify itself as one of those.</string>
+    <string name="backend_error_us_carrier">The catalog\'s North America version of %1$s is only for phones that were not sold by a carrier, and this device does not identify itself as one of those.</string>
     <string name="list_separator">", "</string>
-    <string name="backend_error_other_model">This source named %1$s, which is not a build for this device.</string>
+    <string name="backend_error_other_model">This source named the version %1$s, which is not meant for this device.</string>
     <string name="no_firmware_found">No downloadable firmware found</string>
 
     <string name="no_active_downloads">No active downloads</string>

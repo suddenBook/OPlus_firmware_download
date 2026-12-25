@@ -12,6 +12,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions.Companion.EXTRA_PERMISSIONS
 import androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions.Companion.EXTRA_PERMISSION_GRANT_RESULTS
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
@@ -60,6 +61,7 @@ class HomeScreenPickerTest {
     private val app: Application = RuntimeEnvironment.getApplication()
     private val downloads = MutableStateFlow(emptyMap<String, DownloadCoordinator.DownloadJob>())
     private val started = mutableListOf<DownloadParams>()
+    private var enqueue: (DownloadParams) -> String = { started += it; "id" }
 
     @Before fun setUp() {
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
@@ -177,6 +179,15 @@ class HomeScreenPickerTest {
         assertNotNull(shadowOf(activity.get()).nextStartedActivityForResult)
     }
 
+    @Test fun a_download_that_android_does_not_let_start_is_reported_in_the_words_of_the_app() {
+        enqueue = { throw IllegalStateException("startForegroundService() not allowed") }
+        val activity = open()
+        tapDownload()
+        pick(activity, shadowOf(activity.get()).nextStartedActivityForResult.requestCode)
+        compose.onNodeWithText(text(R.string.download_start_failed)).assertExists()
+        compose.onAllNodesWithText("not allowed", substring = true).assertCountEquals(0)
+    }
+
     @Test fun a_double_tap_opens_one_picker() {
         val activity = open()
         tapDownload()
@@ -194,7 +205,7 @@ class HomeScreenPickerTest {
                     realmeOtaSource = oppoWith("CPH2797_17.0.2.300(EX01)"),
                     danielspringerSource = emptyDanielspringer(),
                     getSnapshot = { FIND_X9_EU },
-                    enqueueDownload = { _, params -> started += params; "id" },
+                    enqueueDownload = { _, params -> enqueue(params) },
                     appIsVisible = flowOf(true),
                     downloads = { downloads },
                 )

@@ -1,5 +1,6 @@
 package com.desmond.ofd.backend.realmeota.data
 
+import com.desmond.ofd.backend.BuildVersion
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 
@@ -32,8 +33,9 @@ data class OtaResponseDto(
     val nvId16: String? = null,
     val aid: String? = null,
 ) {
-    /** The comparable name of the build, or OPPO's internal one if that is missing. */
-    val buildName: String? get() = versionName?.takeIf { it.isNotBlank() } ?: realOtaVersion
+    /** The build that is offered. If its name is missing, OPPO's internal version has to do for that, too. */
+    val build: BuildVersion?
+        get() = listOfNotNull(versionName, realOtaVersion).firstOrNull { it.isNotBlank() }?.let { BuildVersion(it, realOtaVersion) }
 }
 
 @Serializable

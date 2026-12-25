@@ -36,6 +36,8 @@ val RequestTrouble.isTransient: Boolean
 fun IOException.toTrouble(): RequestTrouble {
     val causes = generateSequence<Throwable>(this) { it.cause }.take(MAX_CAUSES).toList()
     return when {
+        // OkHttp tries the addresses of a host side by side. It throws what failed first and attaches the rest to it.
+        causes.any { cause -> cause.suppressed.any { it is SocketTimeoutException } } -> RequestTrouble.Timeout
         causes.any { it is UnknownHostException || it is NoRouteToHostException || NO_ROUTE in it.message.orEmpty() } ->
             RequestTrouble.Offline
         // OkHttp ends a call that ran out of time with a plain InterruptedIOException("timeout").

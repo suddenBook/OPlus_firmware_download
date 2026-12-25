@@ -63,6 +63,6 @@ class HomeViewModelDownloadTest {
             displayUrl = "https://example.org/file.zip", sizeBytes = 9146672362L, md5 = null,
         )
         val result = viewModel.startDownload(Uri.parse("content://documents/selected"), selected, "firmware.zip")
-        assertEquals(DownloadStart.Failed("Service start refused"), result)
+        assertEquals(DownloadStart.Failed, result)
     }
 }

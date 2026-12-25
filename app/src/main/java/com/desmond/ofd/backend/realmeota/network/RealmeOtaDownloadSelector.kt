@@ -44,7 +44,7 @@ internal object RealmeOtaDownloadSelector {
         }
 
         return RealmeOtaDownloadSelection.Success(
-            versionName = response.buildName?.takeIf { it.isNotBlank() }
+            versionName = response.build?.name
                 ?: return RealmeOtaDownloadSelection.Failure(RealmeOtaProblem.UnexpectedAnswer("no version name")),
             realOtaVersion = response.realOtaVersion,
             downloadUrls = downloadUrls,

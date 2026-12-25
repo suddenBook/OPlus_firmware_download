@@ -1,5 +1,6 @@
 package com.desmond.ofd.backend.realmeota
 
+import com.desmond.ofd.backend.BuildVersion
 import com.desmond.ofd.backend.realmeota.data.OtaRequestParams
 import com.desmond.ofd.backend.realmeota.data.OtaResponseDto
 import com.desmond.ofd.backend.realmeota.data.Region
@@ -15,6 +16,8 @@ import com.desmond.ofd.firmware.LinkProblem
 import com.desmond.ofd.firmware.firmwareSourceFor
 import com.desmond.ofd.firmware.isTransient
 import com.desmond.ofd.firmware.parseFirmwareUrlExpiresEpochSeconds
+import com.desmond.ofd.http.LastRefusal
+import com.desmond.ofd.http.RequestTrouble
 
 /** What OPPO's update server has for the phone, or why nothing can be offered. */
 sealed interface RealmeOtaLookup {
@@ -36,10 +39,10 @@ sealed interface RealmeOtaLookup {
         val expiresAtEpochSeconds: Long?,
     ) : RealmeOtaLookup
 
-    /** [offeredVersion] names the build that OPPO offered, if it offered one. */
+    /** [offered] is the build that OPPO offered, if it offered one. */
     data class Failed(
         val problem: RealmeOtaProblem,
-        val offeredVersion: String? = null,
+        val offered: BuildVersion? = null,
     ) : RealmeOtaLookup
 }
 
@@ -50,9 +53,16 @@ sealed interface RealmeOtaLookup {
 class RealmeOtaSource internal constructor(
     private val query: suspend (OtaRequestParams) -> OtaResult = RealmeOtaClient()::query,
     private val probe: FirmwareUrlProbe = FirmwareUrlProbe(),
+    now: () -> Long = System::currentTimeMillis,
 ) {
+    /** OPPO's last answer that it gets too many requests. */
+    private val refusal = LastRefusal(now)
 
-    suspend fun latest(snapshot: DeviceSnapshot): RealmeOtaLookup {
+    /**
+     * What OPPO has for the phone. [onOffer] gets the build that OPPO offers before its links are checked, because that
+     * can take longer than the caller waits.
+     */
+    suspend fun latest(snapshot: DeviceSnapshot, onOffer: (BuildVersion) -> Unit = {}): RealmeOtaLookup {
         // It is sent in an HTTP header, which holds printable ASCII only.
         val installed = snapshot.otaVersion?.trim()
             ?.takeIf { it.isNotEmpty() && it.all { char -> char in ' '..'~' } }
@@ -72,7 +82,7 @@ class RealmeOtaSource internal constructor(
             ),
         )
         return when (answer) {
-            is OtaResult.Success -> verify(answer.response, nvId)
+            is OtaResult.Success -> verify(answer.response, nvId, onOffer)
             is OtaResult.Failure -> RealmeOtaLookup.Failed(answer.problem)
         }
     }
@@ -85,20 +95,29 @@ class RealmeOtaSource internal constructor(
      * by an older one, and OPPO limits how often its servers can be asked.
      */
     private suspend fun ask(asInstalled: OtaRequestParams): OtaResult {
-        val answer = query(asInstalled)
+        val answer = askUnlessRefused(asInstalled)
         if (answer != OtaResult.Failure(RealmeOtaProblem.NoPackage)) return answer
         val baseline = baselineOf(asInstalled.otaVersion)?.takeIf { it != asInstalled.otaVersion }
             ?: return answer
-        return query(asInstalled.copy(otaVersion = baseline))
+        return askUnlessRefused(asInstalled.copy(otaVersion = baseline))
+    }
+
+    private suspend fun askUnlessRefused(question: OtaRequestParams): OtaResult {
+        refusal.current()?.let { return OtaResult.Failure(RealmeOtaProblem.Request(it)) }
+        val answer = query(question)
+        val trouble = ((answer as? OtaResult.Failure)?.problem as? RealmeOtaProblem.Request)?.trouble as? RequestTrouble.Http
+        if (trouble?.code == 429) refusal.note(trouble)
+        return answer
     }
 
     /** From here on the result is about the offered build, whatever turns out to be wrong with it. */
-    private suspend fun verify(response: OtaResponseDto, nvId: String): RealmeOtaLookup {
+    private suspend fun verify(response: OtaResponseDto, nvId: String, onOffer: (BuildVersion) -> Unit): RealmeOtaLookup {
         val selected = when (val selection = RealmeOtaDownloadSelector.select(response, nvId)) {
             is RealmeOtaDownloadSelection.Success -> selection
             is RealmeOtaDownloadSelection.Failure ->
-                return RealmeOtaLookup.Failed(selection.problem, response.buildName)
+                return RealmeOtaLookup.Failed(selection.problem, response.build)
         }
+        response.build?.let(onOffer)
         val problems = selected.downloadUrls.map { url ->
             when (val probed = probe.probe(url, expectedSize = selected.sizeBytes, expectedMd5 = selected.md5)) {
                 // Keep the URL that actually worked, not the resolved one: it is the gate, and
@@ -120,7 +139,7 @@ class RealmeOtaSource internal constructor(
         val problem = problems.firstOrNull { it.isTransient }
             ?: problems.firstOrNull { it != LinkProblem.PackageGone }
             ?: LinkProblem.PackageGone
-        return RealmeOtaLookup.Failed(RealmeOtaProblem.Link(problem), response.buildName)
+        return RealmeOtaLookup.Failed(RealmeOtaProblem.Link(problem), response.build)
     }
 
     private companion object {

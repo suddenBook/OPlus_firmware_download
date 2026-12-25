@@ -36,6 +36,11 @@ class RequestTroubleTest {
             SocketTimeoutException("failed to connect to example.org/203.0.113.7 (port 443) from /10.0.0.5 (port 41234) after 15000ms"),
             InterruptedIOException("timeout"),
             SSLHandshakeException("handshake failed").apply { initCause(SocketTimeoutException("Read timed out")) },
+            // Of two addresses, tried side by side, one refused at once, and the other one never answered.
+            connectFailure("isConnected failed: ECONNREFUSED (Connection refused)")
+                .apply { addSuppressed(SocketTimeoutException("Connect timed out")) },
+            connectFailure("connect failed: ENETUNREACH (Network is unreachable)")
+                .apply { addSuppressed(SocketTimeoutException("Connect timed out")) },
         )) {
             assertEquals("$failure", RequestTrouble.Timeout, failure.toTrouble())
         }

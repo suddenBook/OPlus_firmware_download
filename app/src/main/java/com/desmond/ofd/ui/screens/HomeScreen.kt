@@ -40,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.paneTitle
@@ -67,7 +68,7 @@ fun HomeScreen(modifier: Modifier = Modifier, vm: HomeViewModel = viewModel(fact
     val downloadStartedMessage = stringResource(R.string.download_started)
     val downloadInProgressMessage = stringResource(R.string.download_already_in_progress)
     val copiedMessagePattern = stringResource(R.string.copied_to_clipboard, "%s")
-    val downloadLinkFailedPattern = stringResource(R.string.download_link_failed, "%s")
+    val downloadStartFailedMessage = stringResource(R.string.download_start_failed)
     val choiceLostMessage = stringResource(R.string.download_choice_lost)
     val pickerMissingMessage = stringResource(R.string.file_picker_missing)
 
@@ -97,12 +98,12 @@ fun HomeScreen(modifier: Modifier = Modifier, vm: HomeViewModel = viewModel(fact
             return@rememberLauncherForActivityResult
         }
         tell(
-            when (val res = vm.startDownload(
+            when (vm.startDownload(
                 uri, pendingDownload.outcome, pendingDownload.displayName, pendingDownload.check,
             )) {
                 is DownloadStart.Started -> downloadStartedMessage
                 DownloadStart.AlreadyRunning -> downloadInProgressMessage
-                is DownloadStart.Failed -> downloadLinkFailedPattern.format(res.reason)
+                DownloadStart.Failed -> downloadStartFailedMessage
             },
         )
     }
@@ -246,9 +247,10 @@ private fun DetectedDeviceCard(
             )
             // The two facts that decide what the check may offer.
             val unknown = stringResource(R.string.unknown_value)
+            val region = snapshot.saleRegion?.let { LocalResources.current.regionName(it.code) }
             for (fact in listOf(
                 stringResource(R.string.installed_version, snapshot.displayId?.let(::firmwareVersion) ?: unknown),
-                stringResource(R.string.device_region, snapshot.saleRegion?.code ?: unknown),
+                stringResource(R.string.device_region, region ?: unknown),
             )) {
                 Text(
                     text = fact,

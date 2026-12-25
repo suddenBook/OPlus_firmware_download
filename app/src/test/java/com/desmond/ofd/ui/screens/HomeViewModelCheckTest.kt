@@ -3,8 +3,12 @@ package com.desmond.ofd.ui.screens
 import android.net.Uri
 import android.os.Build
 import android.os.Looper
+import androidx.activity.ComponentActivity
 import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModelProvider
 import com.desmond.ofd.backend.BackendId
+import com.desmond.ofd.backend.BuildVersion
+import com.desmond.ofd.backend.VersionRelation
 import com.desmond.ofd.backend.danielspringer.DanielspringerApi
 import com.desmond.ofd.backend.danielspringer.DanielspringerLookup
 import com.desmond.ofd.backend.danielspringer.DanielspringerSource
@@ -43,9 +47,11 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
@@ -103,6 +109,29 @@ class HomeViewModelCheckTest {
         assertEquals(expected, (state as? HomeUiState.Result)?.realmeOta)
     }
 
+    @Test fun an_older_build_that_oppo_names_by_an_old_style_name_is_not_offered() {
+        val phone = FIND_X9_EU.copy(
+            productName = "RMX3363", brand = Brand.Realme, model = "RMX3363", nvId = "00011011", regionMark = "IN",
+            oplusRom = "V13.0.0", otaVersion = "RMX3363_11.F.12_2120_202311081530", displayId = "RMX3363_11_F.12",
+        )
+        val older = oppoAnswer("RMX3363_11_F.08", "RMX3363_11.F.08_2080_202306151212", nvId16 = "NV1B")
+        // The phone has the newest build. Asked again as the lowest version of the branch, OPPO offers an older one.
+        realmeOta = RealmeOtaSource({ if (it.otaVersion == phone.otaVersion) NO_PACKAGE else older }, FirmwareUrlProbe(cdn()))
+        val state = check(phone) as HomeUiState.Result
+
+        assertEquals("RMX3363_11_F.08", state.winnerOutcome?.versionName)
+        assertEquals(VersionRelation.OLDER, state.relation)
+        assertEquals(null, state.offer)
+    }
+
+    @Test fun a_newer_build_that_oppo_gives_no_name_is_not_hidden_by_an_older_one_of_the_catalog() {
+        val newer = oppoAnswer(versionName = null, "CPH2797_11.C.43_1430_202612060058", nvId16 = "NV44")
+        realmeOta = RealmeOtaSource({ newer }, FirmwareUrlProbe(cdn()))
+        val state = check(FIND_X9_EU, """{"count":1,"releases":[$FIND_X9_BUILD]}""") as HomeUiState.Result
+
+        assertEquals("CPH2797_11.C.43_1430_202612060058", state.offer?.versionName)
+    }
+
     @Test fun a_phone_that_oppo_has_no_package_for_is_not_shown_an_http_error() {
         val state = check(FIND_X9_EU)
 
@@ -140,6 +169,37 @@ class HomeViewModelCheckTest {
             val state = check(FIND_X9_EU, """{"count":1,"releases":[$FIND_X9_BUILD]}""", timeLimit = 500.milliseconds) as HomeUiState.Result
             assertEquals(kind, BackendOutcome.Failure(FailureReason.TookTooLong), state.realmeOta)
             assertEquals(kind, BackendId.DANIELSPRINGER, state.winner)
+        }
+        never.countDown()
+    }
+
+    @Test fun a_newer_build_is_not_forgotten_when_its_download_server_stays_silent() {
+        val never = CountDownLatch(1)
+        val silent = FirmwareUrlProbe(OkHttpClient.Builder().addInterceptor { never.await(); error("too late") }.build())
+        val newer = BuildVersion("CPH2797_17.0.2.300(EX01)", "CPH2797_11.C.43_1430_202612060058")
+        val listed = FIND_X9_BUILD.replace("CPH2797_17.0.0.100(EX01)", newer.name)
+            .replace("CPH2797_11.A.34_1340_202610181151", newer.otaVersion!!)
+        val tookTooLong = BackendOutcome.Failure(FailureReason.TookTooLong, newer)
+
+        realmeOta = RealmeOtaSource({ oppoAnswer(newer.name, newer.otaVersion, nvId16 = "NV44") }, silent)
+        val fromOppo = check(FIND_X9_EU, timeLimit = 500.milliseconds) as HomeUiState.Result
+        assertEquals(tookTooLong, fromOppo.realmeOta)
+
+        realmeOta = RealmeOtaSource({ NO_PACKAGE })
+        val fromTheCatalog = check(
+            FIND_X9_EU, """{"count":1,"releases":[$listed]}""", timeLimit = 500.milliseconds, danielspringerLinks = silent,
+        ) as HomeUiState.Result
+        assertEquals(tookTooLong, fromTheCatalog.danielspringer)
+
+        // The same goes for a fault of the app itself.
+        val faulty = FirmwareUrlProbe(OkHttpClient(), nanoTime = { error("no clock") })
+        realmeOta = RealmeOtaSource({ oppoAnswer(newer.name, newer.otaVersion, nvId16 = "NV44") }, faulty)
+        assertEquals(newer, ((check(FIND_X9_EU) as HomeUiState.Result).realmeOta as BackendOutcome.Failure).offered)
+
+        for (state in listOf(fromOppo, fromTheCatalog)) {
+            assertEquals(newer.name, state.outOfReach)
+            val report = HomeViewModel(RuntimeEnvironment.getApplication(), SavedStateHandle()).checkDiagnostics(state).render()
+            assertTrue(report, "TookTooLong, offered CPH2797_17.0.2.300(EX01), CPH2797_11.C.43_1430_202612060058\n" in report)
         }
         never.countDown()
     }
@@ -288,6 +348,18 @@ class HomeViewModelCheckTest {
         waitUntil("the check ends") { viewModel.state.value is HomeUiState.Result }
     }
 
+    @Test fun a_screen_that_is_opened_again_still_knows_which_server_wants_to_be_left_alone() {
+        // A download can keep the app running after the user has closed the screen. The sources remember the refusals.
+        fun open(): HomeViewModel {
+            val activity = Robolectric.buildActivity(ComponentActivity::class.java).create().get()
+            return ViewModelProvider(activity, HomeViewModel.Factory)[HomeViewModel::class.java]
+        }
+        val before = open()
+        val after = open()
+        assertSame(before.realmeOtaSource, after.realmeOtaSource)
+        assertSame(before.danielspringerSource, after.danielspringerSource)
+    }
+
     @Test fun nobody_is_asked_about_a_phone_of_another_maker() {
         val pixel = DeviceSnapshot(
             productName = "mustang", brand = Brand.Other, model = "Pixel 10 Pro XL", manufacturer = "Google",
@@ -323,16 +395,35 @@ class HomeViewModelCheckTest {
         assertEquals("2026-10-01", build.securityPatch)
     }
 
+    @Test fun a_catalog_with_an_entry_that_cannot_be_read_gives_an_incomplete_result() {
+        val unreadable = """{"model":"CPH2797","region":"EU","version":"CPH2797_17.0.2.300(EX01)","source_url":null}"""
+        for ((catalog, isIncomplete) in listOf("$FIND_X9_BUILD,$unreadable" to true, FIND_X9_BUILD to false)) {
+            val state = check(FIND_X9_EU, """{"releases":[$catalog]}""") as HomeUiState.Result
+            assertEquals("CPH2797_17.0.0.100(EX01)", state.winnerOutcome?.versionName)
+            assertEquals(catalog, isIncomplete, state.isIncomplete)
+            val report = HomeViewModel(RuntimeEnvironment.getApplication(), SavedStateHandle()).checkDiagnostics(state).render()
+            assertEquals(report, isIncomplete, "9d3a6e1fb2753dda399ae165d06824ab, other entries unreadable\n" in report)
+        }
+        // The link of the build that can be read leads to a file of another size.
+        val broken = FIND_X9_BUILD.replace("$FIND_X9_SIZE", "1")
+        for ((catalog, isIncomplete) in listOf("$broken,$unreadable" to true, broken to false)) {
+            val state = check(FIND_X9_EU, """{"releases":[$catalog]}""") as HomeUiState.Result
+            assertEquals("CPH2797_17.0.0.100(EX01)", (state.danielspringer as BackendOutcome.Failure).offered?.name)
+            assertEquals(catalog, isIncomplete, state.isIncomplete)
+        }
+    }
+
     @Test fun each_danielspringer_failure_reaches_the_screen_with_its_reason() {
         val refusal = RequestTrouble.Http(403)
         val wrongSize = LinkProblem.WrongSize(observed = FIND_X9_SIZE, expected = 1)
+        val listed = BuildVersion("CPH2797_17.0.0.100(EX01)", "CPH2797_11.A.34_1340_202610181151")
         for ((catalog, reason, build) in listOf(
             Triple("""{"count":0,"releases":[]}""", DanielspringerLookup.ModelNotListed, null),
             Triple("<html>maintenance</html>", DanielspringerLookup.UnreadableAnswer("not the documented JSON"), null),
             Triple(null, DanielspringerLookup.RequestFailed(refusal), null),
             Triple(
                 """{"count":1,"releases":[${FIND_X9_BUILD.replace("$FIND_X9_SIZE", "1")}]}""",
-                DanielspringerLookup.LinkUnverified(wrongSize, "CPH2797_17.0.0.100(EX01)"), "CPH2797_17.0.0.100(EX01)",
+                DanielspringerLookup.LinkUnverified(wrongSize, listed), listed,
             ),
         )) {
             val state = check(FIND_X9_EU, catalog) as HomeUiState.Result
@@ -345,7 +436,8 @@ class HomeViewModelCheckTest {
         val report = HomeViewModel(RuntimeEnvironment.getApplication(), SavedStateHandle()).checkDiagnostics(state).render()
         for (line in listOf(
             "realme-ota         FAIL NoPackage\n",
-            "danielspringer.at  OK   CPH2797_17.0.0.100(EX01), $FIND_X9_SIZE bytes, md5 9d3a6e1fb2753dda399ae165d06824ab\n",
+            "danielspringer.at  OK   CPH2797_17.0.0.100(EX01), CPH2797_11.A.34_1340_202610181151, " +
+                "$FIND_X9_SIZE bytes, md5 9d3a6e1fb2753dda399ae165d06824ab\n",
             "winner: danielspringer.at, compared with the installed build: OLDER\n",
         )) assertTrue("$line is missing in\n$report", line in report)
         assertFalse(report, "example.org" in report)
@@ -371,13 +463,32 @@ class HomeViewModelCheckTest {
         assertTrue(report, "winner: none\n" in report)
     }
 
+    private fun oppoAnswer(versionName: String?, otaVersion: String, nvId16: String) = OtaResult.Success(
+        OtaResponseDto(
+            versionName = versionName, realOtaVersion = otaVersion, nvId16 = nvId16,
+            components = listOf(
+                Component(
+                    componentName = "my_manifest",
+                    componentPackets = ComponentPacket(url = "https://cdn.test/firmware.zip", md5 = "", size = "$FIND_X9_SIZE"),
+                ),
+            ),
+        ),
+    )
+
+    /** Serves every package. */
+    private fun cdn() = OkHttpClient.Builder().addInterceptor { chain ->
+        Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(206).message("")
+            .header("Content-Range", "bytes 0-0/$FIND_X9_SIZE").body("x".toResponseBody()).build()
+    }.build()
+
     /** Runs a whole check against fake servers and returns the state it ends in. A null [catalog] is a refusal. */
     private fun check(
         snapshot: DeviceSnapshot,
         catalog: String? = EMPTY_CATALOG,
         timeLimit: Duration = 30.seconds,
+        danielspringerLinks: FirmwareUrlProbe = FirmwareUrlProbe(cdn()),
     ): HomeUiState {
-        val viewModel = viewModel(snapshot, catalog, timeLimit)
+        val viewModel = viewModel(snapshot, catalog, timeLimit, danielspringerLinks)
         viewModel.checkAuto()
         waitUntil("the check ends") { viewModel.state.value !in listOf(HomeUiState.Idle, HomeUiState.Loading) }
         return viewModel.state.value
@@ -387,16 +498,14 @@ class HomeViewModelCheckTest {
         snapshot: DeviceSnapshot,
         catalog: String? = EMPTY_CATALOG,
         timeLimit: Duration = 30.seconds,
+        danielspringerLinks: FirmwareUrlProbe = FirmwareUrlProbe(cdn()),
     ) = HomeViewModel(
         RuntimeEnvironment.getApplication(),
         SavedStateHandle(),
         realmeOtaSource = realmeOta,
         danielspringerSource = DanielspringerSource(
             api = DanielspringerApi(client(danielspringerRequests, code = if (catalog == null) 403 else 200) { catalog.orEmpty() }),
-            probe = FirmwareUrlProbe(OkHttpClient.Builder().addInterceptor { chain ->
-                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(206).message("")
-                    .header("Content-Range", "bytes 0-0/$FIND_X9_SIZE").body("x".toResponseBody()).build()
-            }.build()),
+            probe = danielspringerLinks,
         ),
         getSnapshot = { snapshot },
         sourceTimeLimit = timeLimit,
@@ -423,6 +532,7 @@ class HomeViewModelCheckTest {
         }.build()
 
     private companion object {
+        val NO_PACKAGE = OtaResult.Failure(RealmeOtaProblem.NoPackage)
         const val EMPTY_CATALOG = """{"count":0,"releases":[]}"""
         const val FIND_X9_SIZE = 9156563614L
         const val FIND_X9_BUILD = """{"model":"CPH2797","region":"EU","version":"CPH2797_17.0.0.100(EX01)",

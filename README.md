@@ -6,7 +6,7 @@ Minimum supported Android version: Android 13.
 
 ## Backends
 
-The app queries two sources in parallel. Each has 30 seconds, including the check of its download link. After that its row says that it took too long, so an unreachable server holds back the other result for 30 seconds at most.
+The app queries two sources in parallel. Each has 30 seconds, including the check of its download link. After that its row says that it took too long, so an unreachable server holds back the other result for 30 seconds at most. If the source has named a build by then and only its download server stays silent, the row names that build.
 
 A running check can be canceled. When the app leaves the screen, the check stops, because Android 15 and later soon take the network away from an app in the background, and it starts again when the user returns. While a download is running the app keeps its network, and the check goes on.
 
@@ -20,7 +20,7 @@ This backend asks OPPO's own update servers. The app ports the request logic of 
 - decrypt the answer
 - read the version, download links, size, and MD5 of the package
 
-The app first asks as the installed build and marks the check as started by the user. OPPO then follows its upgrade path for that build. A phone that already has the newest build gets no package that way (OPPO's code `2004`). Only then does the app ask once more, as the lowest version of the phone's own branch, such as `PLK110_11.C.00_0001_100000000000`. What OPPO offers to that version is usually the installed build, but it can be an older one. Every other answer is final, so a check asks OPPO at most twice. If no link of the offered build works, the app reports that build instead of replacing it by an older one.
+The app first asks as the installed build and marks the check as started by the user. OPPO then follows its upgrade path for that build. A phone that already has the newest build gets no package that way (OPPO's code `2004`). Only then does the app ask once more, as the lowest version of the phone's own branch, such as `PLK110_11.C.00_0001_100000000000`. What OPPO offers to that version is usually the installed build, but it can be an older one. Every other answer is final, so a check asks OPPO at most twice. If no link of the offered build works, the app reports that build instead of replacing it by an older one. After `429` (too many requests) the app, while it is running, does not ask OPPO again until the time in `Retry-After` has passed, or for five minutes if OPPO names no time, and for one hour at most. A check in the meantime repeats that answer with the wait that is left.
 
 OPPO's answer names the NV ID that its build is for, and the app offers the build only if that is the NV ID it asked with. If the phone has no NV ID, the app assumes the usual one for China, India, and the EU. For a phone sold elsewhere it then asks nothing; the same goes for a phone whose OTA version cannot be read or whose NV ID has an unknown form. Some builds are served only to a phone that signs the request with a key from its hardware. The app cannot do that, and says so.
 
@@ -34,9 +34,9 @@ Queried through the site's public JSON API:
 GET /api/ota.php?model=<MODEL>
 ```
 
-The `model` filter takes the bare model code, such as `CPH2797`, without the region suffix that the product name of some phones carries. Only a release for the phone's own region is offered; if the catalog lists the model for other regions only, the app says so. Among those releases the highest version wins, and between equal versions the later build. The site's own `latest=1` filter is not used, because it keeps one build per device label and region, and a label can cover several models. While the app is running, an answer is reused for as long as the site's `Cache-Control` header allows, five minutes at present, and is then confirmed by its `ETag` with `If-None-Match`.
+The `model` filter takes the bare model code, such as `CPH2797`, without the region suffix that the product name of some phones carries. Only a release for the phone's own region is offered; if the catalog lists the model for other regions only, the app says so. Among those releases the highest version wins, and between equal versions the later build. An optional fact that the app cannot read, such as the size, counts as missing. If it cannot read what an offer needs, such as the link, and the entry may be a newer build for the phone's region, the card says that the source lists something that the app cannot read. The site's own `latest=1` filter is not used, because it keeps one build per device label and region, and a label can cover several models. While the app is running, an answer is reused for as long as the site's `Cache-Control` header allows, five minutes at present, and is then confirmed by its `ETag` with `If-None-Match`.
 
-A timeout, a lost connection or a server error is retried once after a short pause, unless the site asks for more than 10 seconds. `403` and `429` are never retried, because the site answers persistence by blocking the address. After one of them the app, while it is running, does not ask the site again until the time in `Retry-After` has passed, or for five minutes if the site names no time, and for one hour at most. A check in the meantime repeats the refusal.
+A lost connection or a server error is retried once after a short pause, unless the site asks for more than 10 seconds. If the site does not answer within 15 seconds, the app does not ask again, because the result of the other source has to wait for this one. `403` and `429` are never retried, because the site answers persistence by blocking the address. After one of them the app, while it is running, does not ask the site again until the time in `Retry-After` has passed, or for five minutes if the site names no time, and for one hour at most. A check in the meantime repeats the refusal with the wait that is left.
 
 The API returns a `source_url` — an OPPO `/downloadCheck` gate URL, or for a few builds a direct link — and optional size and MD5 metadata. The app resolves and probes the link, checks its size and any CDN checksum against the catalog, and retains the catalog MD5 for final file verification even when the CDN has no checksum header.
 
@@ -75,16 +75,25 @@ PLK110_16.0.5.702(CN01)
 
 Here `16.0.7.206` is newer than `16.0.5.702`.
 
-The newest result wins, and a tie goes to realme-ota. A version that cannot be parsed counts as older than one that can. If neither can be parsed, that is a tie as well, because comparing them as strings would leave the choice to the alphabet.
+Builds up to Android 13 can have a name without such a body, for example `NE2213_11_C.01`. The app then compares the four-digit numbers in the OTA versions, which rise with every build of a model:
 
-The winner is then compared with the installed build, `ro.build.display.id`:
+```text
+NE2213_11.C.01_1010_202205052223
+NE2213_11.A.13_0130_202204291651
+```
+
+Here `1010` is newer than `0130`. The letter does not count, because the catalog and the phone can give the same build different ones.
+
+The newest result wins. If the two are equal or cannot be compared in either way, one whose name can be parsed wins over one whose name cannot, and a tie goes to realme-ota. Two names that cannot be parsed are a tie as well, because comparing them as strings would leave the choice to the alphabet. A result that is newer than the installed build wins over any other that is not.
+
+The winner is then compared with the installed build, `ro.build.display.id` and `ro.build.version.ota`:
 
 - A newer build is offered.
 - The installed build is marked as installed and still offered.
 - For an older build the app says that it found nothing newer. It offers neither a download nor a link, because an older build can leave a phone unusable.
-- If one of the two names holds no comparable version, the build is offered with a note that the user has to compare them.
+- If the two cannot be compared in either way, the build is offered with a note that the user has to compare them.
 
-The app does not call a phone up to date when it cannot know. If a source names a newer build that the app cannot offer, the card names that build too. If a source gave no answer and the other one has nothing newer, the card says that the result is incomplete.
+The app does not call a phone up to date when it cannot know. If a source names a newer build that the app cannot offer, the card names that build too, unless its catalog entry cannot be read. If one source gave no answer, or listed something that the app cannot read, and there is nothing newer to offer, the card says that the result is incomplete. If neither gave an answer, it says that the check could not be carried out.
 
 The row of the other source says whether its build is the same version, older, or not comparable. If both sources have the same version but different files, which shows in the size or the MD5, the row says that too.
 
@@ -96,7 +105,7 @@ Firmware links are pre-signed and live only minutes, while a full package is sev
 
 The CN manual CDN (`gauss-compota-c-cn.allawnfs.com`) sometimes returns `404 NoSuchKey` for a package still present on the official automatic CDN (`gauss-compotaauto-c-cn.allawnfs.com`). On that specific 404, the shared resolver tries the same signed object path on the automatic CDN and verifies its size and checksum. Firmware checks, Copy URL, initial downloads, and in-flight URL refreshes all use this resolver. A download writes nothing before a link has passed this check, and a failed check is not mistaken for a server without range support.
 
-If the CDN refuses a link that came from a gate, the resolver asks the gate once for a fresh one and checks that, unless the gate hands out the same link again. Firmware checks and Copy URL also repeat a check up to twice after a problem that may pass, such as a lost connection or a server error, unless it has already taken long or the server asks for a long wait. Downloads leave that to their own retries.
+If the CDN refuses a link that came from a gate, the resolver asks the gate once for a fresh one and checks that, unless the gate hands out the same link again. Firmware checks and Copy URL also repeat a check up to twice after a problem that may pass, such as a lost connection or a server error, unless it has already taken long, the server did not answer in time, or it asks for a long wait. Downloads leave that to their own retries.
 
 Foreground work starts as soon as a save location is selected, before the link is checked. It stops when no download can go on by itself, even when cards remain in the Downloads tab.
 
@@ -132,13 +141,13 @@ Canceling a download cancels its HTTP calls, removes it from the Downloads tab a
 
 ## Diagnostics
 
-A failed download offers a copy-pasteable report, and so does a check in which a source failed, even if the other one had a build. The report contains:
+A failed download offers a copy-pasteable report, and so does a check in which a source failed or could not be read completely, even if there is a build. The report contains:
 
 - the version of the app and the time of the check
 - the product name, the marketing name, and the model code
 - the installed build with its OTA, ColorOS, and Android versions
 - the region, the raw values it was read from, and the NV ID
-- for each source the version, size, and MD5 of its build, or the reason why it has none
+- for each source the version, OTA version, size, and MD5 of its build, or the reason why it has none
 - which source won, and how its build compares with the installed one
 - for a failed download also its source, its target, the expected size and MD5, and the error
 

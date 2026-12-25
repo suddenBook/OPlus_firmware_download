@@ -15,6 +15,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.desmond.ofd.R
+import com.desmond.ofd.backend.BuildVersion
 import com.desmond.ofd.backend.danielspringer.DanielspringerLookup
 import com.desmond.ofd.backend.realmeota.RealmeOtaProblem
 import com.desmond.ofd.firmware.FirmwareSource
@@ -69,6 +70,7 @@ class ResultCardTest {
 
     @Test fun a_newer_build_out_of_reach_is_mentioned_beside_what_is_offered() {
         show(outOfReach("CPH2797_17.0.2.300(EX01)"), build("CPH2797_17.0.1.200(EX01)"))
+        compose.onNodeWithText(text(R.string.latest_downloadable_firmware)).assertIsDisplayed()
         compose.onNodeWithText(text(R.string.already_installed)).assertIsDisplayed()
         compose.onNodeWithText(text(R.string.newer_out_of_reach, "17.0.2.300(EX01)")).assertIsDisplayed()
         assertDownloadIsOffered()
@@ -79,6 +81,8 @@ class ResultCardTest {
         compose.onNodeWithText(text(R.string.newer_exists)).assertIsDisplayed()
         compose.onNodeWithText(text(R.string.newer_out_of_reach, "17.0.2.300(EX01)")).assertIsDisplayed()
         for (wrong in listOf(R.string.nothing_newer, R.string.result_incomplete)) absent(text(wrong))
+        // The older one that could be had is not the newest available one.
+        absent(text(R.string.newest_is_older, "17.0.0.100(EX01)"))
         assertNothingIsOffered()
     }
 
@@ -90,9 +94,22 @@ class ResultCardTest {
         assertNothingIsOffered()
     }
 
+    @Test fun a_check_that_named_a_newer_version_is_not_called_a_failure() {
+        val newer = BuildVersion("CPH2797_17.0.2.300(EX01)")
+        val refused = DanielspringerLookup.LinkUnverified(LinkProblem.Request(RequestTrouble.Http(403)), newer)
+        show(NO_CONNECTION, BackendOutcome.Failure(FailureReason.Danielspringer(refused), newer))
+        compose.onNodeWithText(text(R.string.newer_exists)).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.newer_out_of_reach, "17.0.2.300(EX01)")).assertIsDisplayed()
+        // The other source may be able to deliver it.
+        compose.onNodeWithText(text(R.string.result_incomplete)).assertIsDisplayed()
+        absent(text(R.string.couldnt_check))
+        assertNothingIsOffered()
+    }
+
     @Test fun a_phone_that_seems_up_to_date_may_not_be_if_a_source_gave_no_answer() {
         for ((offered, isDoubtful) in listOf(
             "CPH2797_17.0.1.200(EX01)" to true, "CPH2797_17.0.0.100(EX01)" to true, "CPH2797_17.0.2.300(EX01)" to false,
+            "CPH2797_11_C.26" to true,
         )) {
             show(NO_CONNECTION, build(offered))
             compose.onAllNodesWithText(text(R.string.result_incomplete)).assertCountEquals(if (isDoubtful) 1 else 0)
@@ -100,6 +117,29 @@ class ResultCardTest {
         // This source has answered, only not with a build.
         show(build("CPH2797_17.0.1.200(EX01)"), failure(DanielspringerLookup.ModelNotListed))
         absent(text(R.string.result_incomplete))
+        // And this one has named its build, which is no newer.
+        val installed = BuildVersion("CPH2797_17.0.1.200(EX01)")
+        show(BackendOutcome.Failure(FailureReason.TookTooLong, installed), build("CPH2797_17.0.1.200(EX01)"))
+        absent(text(R.string.result_incomplete))
+    }
+
+    @Test fun an_entry_of_the_catalog_that_the_app_cannot_read_is_mentioned_because_it_may_be_newer() {
+        for ((listed, isDoubtful) in listOf("CPH2797_17.0.1.200(EX01)" to true, "CPH2797_17.0.2.300(EX01)" to false)) {
+            show(NO_PACKAGE, build(listed).copy(isIncomplete = true))
+            compose.onNodeWithText(text(R.string.backend_lists_unreadable), substring = true).assertIsDisplayed()
+            compose.onAllNodesWithText(text(R.string.result_incomplete)).assertCountEquals(if (isDoubtful) 1 else 0)
+        }
+        // Also if the link of the build that could be read does not work.
+        val installed = BuildVersion("CPH2797_17.0.1.200(EX01)")
+        val gone = FailureReason.Danielspringer(DanielspringerLookup.LinkUnverified(LinkProblem.PackageGone, installed))
+        show(build("CPH2797_17.0.1.200(EX01)"), BackendOutcome.Failure(gone, installed, isIncomplete = true))
+        for (told in listOf(R.string.backend_error_package_gone, R.string.backend_lists_unreadable)) {
+            compose.onNodeWithText(text(told), substring = true).assertIsDisplayed()
+        }
+        compose.onNodeWithText(text(R.string.result_incomplete)).assertIsDisplayed()
+
+        show(build("CPH2797_17.0.2.300(EX01)"), build("CPH2797_17.0.2.300(EX01)").copy(isIncomplete = true))
+        compose.onNodeWithText(text(R.string.copy_diagnostics)).assertIsDisplayed()
     }
 
     @Test fun without_an_answer_the_check_has_failed_and_with_one_there_is_no_firmware() {
@@ -190,9 +230,10 @@ class ResultCardTest {
     private companion object {
         val NO_CONNECTION =
             BackendOutcome.Failure(FailureReason.RealmeOta(RealmeOtaProblem.Request(RequestTrouble.Offline)))
+        val NO_PACKAGE = BackendOutcome.Failure(FailureReason.RealmeOta(RealmeOtaProblem.NoPackage))
 
         fun outOfReach(versionName: String) = BackendOutcome.Failure(
-            FailureReason.RealmeOta(RealmeOtaProblem.Link(LinkProblem.PackageGone)), versionName,
+            FailureReason.RealmeOta(RealmeOtaProblem.Link(LinkProblem.PackageGone)), BuildVersion(versionName),
         )
 
         fun failure(problem: DanielspringerLookup.Failed) = BackendOutcome.Failure(FailureReason.Danielspringer(problem))

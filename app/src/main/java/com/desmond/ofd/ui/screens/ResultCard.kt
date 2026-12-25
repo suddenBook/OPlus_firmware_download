@@ -278,11 +278,14 @@ private fun BackendsBreakdown(state: HomeUiState.Result) {
             label = stringResource(backendLabelRes(id)),
             outcome = outcome,
             isWinner = state.winner == id,
-            detail = when (outcome) {
-                is BackendOutcome.Success ->
-                    state.rowLabel(id)?.let { stringResource(it, firmwareVersion(outcome.versionName)) }.orEmpty()
-                is BackendOutcome.Failure -> LocalResources.current.failureText(outcome, state.device)
-            },
+            detail = listOfNotNull(
+                when (outcome) {
+                    is BackendOutcome.Success ->
+                        state.rowLabel(id)?.let { stringResource(it, firmwareVersion(outcome.versionName)) }
+                    is BackendOutcome.Failure -> LocalResources.current.failureText(outcome, state.device)
+                },
+                stringResource(R.string.backend_lists_unreadable).takeIf { outcome.isIncomplete },
+            ).joinToString("\n"),
         )
     }
 }
@@ -347,8 +350,7 @@ private fun remarksOn(state: HomeUiState.Result): List<String> {
         state.outOfReach?.let { stringResource(R.string.newer_out_of_reach, firmwareVersion(it)) },
         // Next to a newer build, or a check that failed as a whole, this would say nothing new.
         stringResource(R.string.result_incomplete).takeIf {
-            state.isIncomplete && !state.isInconclusive &&
-                state.relation != VersionRelation.NEWER && state.relation != VersionRelation.UNKNOWN
+            state.isIncomplete && !state.isInconclusive && state.relation != VersionRelation.NEWER
         },
     )
 }
@@ -402,8 +404,8 @@ private fun NothingToOffer(
 }
 
 /**
- * Offered as soon as one source failed, also when the other one had a build. Nobody would learn of
- * the reason otherwise. It stands out only when there is nothing else to do.
+ * Offered as soon as one source failed or could not be read completely, also when there is a build.
+ * Nobody would learn of the reason otherwise. It stands out only when there is nothing else to do.
  */
 @Composable
 private fun CopyDiagnostics(
@@ -411,7 +413,7 @@ private fun CopyDiagnostics(
     diagnosticsText: () -> String,
     onCopied: (String) -> Unit,
 ) {
-    if (state.outcomes().none { (_, outcome) -> outcome is BackendOutcome.Failure }) return
+    if (!state.isIncomplete && state.outcomes().none { (_, outcome) -> outcome is BackendOutcome.Failure }) return
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     val label = stringResource(R.string.copy_diagnostics)

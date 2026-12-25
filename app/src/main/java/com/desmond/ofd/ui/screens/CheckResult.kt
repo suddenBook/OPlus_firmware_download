@@ -3,6 +3,7 @@ package com.desmond.ofd.ui.screens
 import androidx.annotation.StringRes
 import com.desmond.ofd.R
 import com.desmond.ofd.backend.BackendId
+import com.desmond.ofd.backend.BuildVersion
 import com.desmond.ofd.backend.VersionRelation
 import com.desmond.ofd.backend.VersionResolver
 import com.desmond.ofd.backend.danielspringer.DanielspringerLookup
@@ -11,6 +12,7 @@ import com.desmond.ofd.backend.pickWinner
 import com.desmond.ofd.backend.realmeota.RealmeOtaProblem
 import com.desmond.ofd.device.DeviceSnapshot
 import com.desmond.ofd.device.toDiagnostics
+import com.desmond.ofd.diag.DeviceDiagnostics
 import com.desmond.ofd.firmware.FirmwareSource
 import com.desmond.ofd.firmware.LinkProblem
 import com.desmond.ofd.firmware.isTransient
@@ -20,6 +22,9 @@ import kotlinx.serialization.Serializable
 
 /** What one source has for the device. */
 sealed interface BackendOutcome {
+    /** The source also has something that the app cannot read and that may be newer. */
+    val isIncomplete: Boolean
+
     @Serializable
     data class Success(
         /** Comparable display version, e.g. `PLK110_16.0.7.206(CN01)` (numeric, dotted). */
@@ -36,15 +41,21 @@ sealed interface BackendOutcome {
         val securityPatch: String? = null,
         val expiresAtEpochSeconds: Long? = null,
         /**
-         * Optional internal OPPO OTA version like `PLK110_11.A.63_0630_202605061316` —
-         * carries the build timestamp but contains letters so it's NOT comparable. Used
-         * for the build date only.
+         * Optional internal OPPO OTA version like `PLK110_11.A.63_0630_202605061316`. It carries the build
+         * timestamp, and a number that is compared when [versionName] holds no version.
          */
         val realOtaVersion: String? = null,
-    ) : BackendOutcome
+        override val isIncomplete: Boolean = false,
+    ) : BackendOutcome {
+        val version: BuildVersion get() = BuildVersion(versionName, realOtaVersion)
+    }
 
-    /** [offeredVersion] names the build that the source has but cannot deliver, if there is one. */
-    data class Failure(val reason: FailureReason, val offeredVersion: String? = null) : BackendOutcome
+    /** [offered] is the build that the source has but cannot deliver, if there is one. */
+    data class Failure(
+        val reason: FailureReason,
+        val offered: BuildVersion? = null,
+        override val isIncomplete: Boolean = false,
+    ) : BackendOutcome
 }
 
 /** Why a source has nothing to offer. [failureText] puts it into words for the screen. */
@@ -107,11 +118,17 @@ internal val HomeUiState.troubles: List<RequestTrouble>
     get() = (this as? HomeUiState.Result)?.outcomes().orEmpty()
         .mapNotNull { (_, outcome) -> (outcome as? BackendOutcome.Failure)?.reason?.trouble }
 
+/** Both names of a build for the diagnostics report, because either of them can decide which build is newer. */
+internal fun BuildVersion.inFull(): String = setOfNotNull(name, otaVersion).joinToString()
+
 /** The reason as the source gave it, for the diagnostics report. */
-internal fun BackendOutcome.Failure.technicalDetail(): String = when (reason) {
-    is FailureReason.RealmeOta -> reason.problem.toString() + offeredVersion?.let { ", offered $it" }.orEmpty()
-    is FailureReason.Danielspringer -> reason.problem.toString()
-    else -> reason.toString()
+internal fun BackendOutcome.Failure.technicalDetail(): String {
+    val offer = offered?.let { ", offered ${it.inFull()}" }.orEmpty()
+    return when (reason) {
+        is FailureReason.RealmeOta -> "${reason.problem}$offer"
+        is FailureReason.Danielspringer -> reason.problem.toString()
+        else -> "$reason$offer"
+    }
 }
 
 /**
@@ -133,36 +150,41 @@ internal fun checkResult(
         BackendId.REALME_OTA to realmeOta.ifForDevice(),
         BackendId.DANIELSPRINGER to danielspringer.ifForDevice(),
     )
-    val winner = pickWinner(
-        outcomes.mapNotNull { (id, outcome) -> (outcome as? BackendOutcome.Success)?.let { id to it.versionName } },
-    )
+    val device = snapshot.toDiagnostics()
+    fun BuildVersion.isNewerThan(other: BuildVersion) = VersionResolver.relation(this, other) == VersionRelation.NEWER
+
+    val builds = outcomes.mapNotNull { (id, outcome) -> (outcome as? BackendOutcome.Success)?.let { id to it.version } }
+    // Two builds that cannot be compared with each other may still compare with the installed one.
+    val winner = pickWinner(builds.filter { (_, build) -> build.isNewerThan(device.installed) }.ifEmpty { builds })
     val newest = outcomes[winner] as? BackendOutcome.Success
-    val relation = newest?.let { relation(it.versionName, snapshot.displayId) }
+    val relation = newest?.let { VersionResolver.relation(it.version, device.installed) }
     // The best build that the user has or can have. A source may have named a newer one.
-    val best = if (newest == null || relation == VersionRelation.OLDER) snapshot.displayId else newest.versionName
+    val best = if (newest == null || relation == VersionRelation.OLDER) device.installed else newest.version
     val named = outcomes.values.mapNotNull { (it as? BackendOutcome.Failure)?.buildForRegion() }
-        .filter { isForModel(it, snapshot.modelCode) }
+        .filter { isForModel(it.name, snapshot.modelCode) && it.isNewerThan(best) }
         .maxWithOrNull(VersionResolver::compare)
     return HomeUiState.Result(
         marketingName = snapshot.marketName ?: snapshot.productName,
-        device = snapshot.toDiagnostics(),
+        device = device,
         checkedAt = checkedAt,
         realmeOta = outcomes.getValue(BackendId.REALME_OTA),
         danielspringer = outcomes.getValue(BackendId.DANIELSPRINGER),
         winner = winner,
         winnerOutcome = newest,
         relation = relation,
-        outOfReach = named?.takeIf { relation(it, best) == VersionRelation.NEWER },
+        outOfReach = named?.name,
     )
 }
 
 /** The build that a source has named but cannot deliver, unless there may be none for the device's region. */
-private fun BackendOutcome.Failure.buildForRegion(): String? = offeredVersion.takeUnless {
+private fun BackendOutcome.Failure.buildForRegion(): BuildVersion? = offered.takeUnless {
     when ((reason as? FailureReason.RealmeOta)?.problem) {
         is RealmeOtaProblem.OtherRegion, RealmeOtaProblem.RegionUnconfirmed, RealmeOtaProblem.NoPackage -> true
         else -> false
     }
 }
+
+private val DeviceDiagnostics.installed: BuildVersion get() = BuildVersion(firmwareVersion.orEmpty(), otaBuild)
 
 /** What the row of a source says about its build, or null if it has none. */
 @StringRes
@@ -171,17 +193,17 @@ internal fun HomeUiState.Result.rowLabel(id: BackendId): Int? {
     val newest = winnerOutcome ?: return null
     return when {
         // Nothing is offered, so the installed build is what the user will compare it with.
-        relation == VersionRelation.OLDER -> when (relation(build.versionName, device.firmwareVersion)) {
+        relation == VersionRelation.OLDER -> when (VersionResolver.relation(build.version, device.installed)) {
             VersionRelation.OLDER -> R.string.backend_older_than_installed
             else -> R.string.backend_not_comparable
         }
         id == winner -> {
             val isRanked = outcomes().none { (_, other) ->
-                other is BackendOutcome.Success && relation(other.versionName, newest.versionName) == VersionRelation.UNKNOWN
+                other is BackendOutcome.Success && VersionResolver.relation(other.version, newest.version) == VersionRelation.UNKNOWN
             }
             if (isRanked) R.string.backend_newest else R.string.backend_not_comparable
         }
-        else -> when (relation(build.versionName, newest.versionName)) {
+        else -> when (VersionResolver.relation(build.version, newest.version)) {
             VersionRelation.SAME ->
                 if (isSameFile(build, newest)) R.string.backend_same_version else R.string.backend_same_version_other_file
             VersionRelation.OLDER -> R.string.backend_older
@@ -189,10 +211,6 @@ internal fun HomeUiState.Result.rowLabel(id: BackendId): Int? {
         }
     }
 }
-
-/** Two old-style names such as `NE2213_11_C.26` cannot be ranked, but they can be equal. */
-private fun relation(offered: String, other: String?): VersionRelation =
-    if (offered == other) VersionRelation.SAME else VersionResolver.relation(offered, other)
 
 /** False only if size or checksum prove the opposite. */
 private fun isSameFile(a: BackendOutcome.Success, b: BackendOutcome.Success): Boolean {

@@ -27,8 +27,9 @@ internal class FirmwareUrlProbe(
 ) {
     /**
      * Follows a gate link to the CDN and checks that the CDN serves the whole package. A problem
-     * that may pass is checked up to twice more, unless that would start after [RETRY_LIMIT] or
-     * [retryTransient] is false because the caller has a retry policy of its own.
+     * that may pass is checked up to twice more, unless a server did not answer in time, the next
+     * attempt would start after [RETRY_LIMIT], or [retryTransient] is false because the caller has a
+     * retry policy of its own.
      *
      * Safe to call on the main thread. Everything runs on [Dispatchers.IO], also closing the
      * responses, because OkHttp first reads what is left of a body, and Android forbids that on
@@ -45,7 +46,7 @@ internal class FirmwareUrlProbe(
         if (retryTransient) {
             for (usual in RETRY_PAUSES) {
                 val wait = (result as? FirmwareUrlProbeResult.Failure)?.problem?.waitBeforeRetry(usual) ?: break
-                // Someone is waiting for this check. Timeouts must not add up to minutes.
+                // Someone is waiting for this check. Slow answers must not add up to minutes.
                 if ((nanoTime() - startedAt).nanoseconds + wait > RETRY_LIMIT) break
                 pause(wait)
                 result = probeOnce(url, expectedSize, expectedMd5)
@@ -56,11 +57,13 @@ internal class FirmwareUrlProbe(
 
     /**
      * The wait before checking again, or null when that would not help soon: the problem will not
-     * pass by itself, or the server asks for a longer wait than a check may take.
+     * pass by itself, the server has used up the time for an answer, or it asks for a longer wait
+     * than a check may take.
      */
     private fun LinkProblem.waitBeforeRetry(usual: Duration): Duration? {
-        if (!isTransient) return null
-        val asked = ((this as? LinkProblem.Request)?.trouble as? RequestTrouble.Http)?.retryAfterSeconds?.seconds
+        val trouble = (this as? LinkProblem.Request)?.trouble
+        if (!isTransient || trouble == RequestTrouble.Timeout) return null
+        val asked = (trouble as? RequestTrouble.Http)?.retryAfterSeconds?.seconds
         return maxOf(usual, asked ?: usual).takeIf { it <= MAX_RETRY_AFTER }
     }
 
@@ -184,7 +187,7 @@ internal class FirmwareUrlProbe(
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
             .build()
     }
 }

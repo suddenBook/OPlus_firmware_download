@@ -7,7 +7,7 @@
 
     <string name="download_started">已开始下载</string>
     <string name="download_already_in_progress">该固件已在下载中。请到“下载”标签查看进度。</string>
-    <string name="download_link_failed">无法开始下载：%1$s</string>
+    <string name="download_start_failed">无法开始下载，请重试。</string>
     <string name="download_choice_lost">应用已重新启动，之前选择的固件信息已丢失。请重新检查，然后点按“下载”。</string>
     <string name="file_picker_missing">无法打开文件选择器。请确认系统自带的“文件”应用已启用。</string>
     <string name="save_location_permission_failed">无法保留该保存位置的访问权限。请换一个文件夹或文件提供程序。</string>
@@ -15,6 +15,7 @@
     <string name="detected_device">检测到的设备</string>
     <string name="installed_version">已安装：%1$s</string>
     <string name="device_region">区域：%1$s</string>
+    <string name="region_north_america">北美</string>
     <string name="unknown_value">未知</string>
     <string name="checking">正在检查…</string>
     <string name="check_for_firmware">检查固件</string>
@@ -31,7 +32,7 @@
     <string name="newest_is_older">可用的最新版本 %1$s 比已安装的版本旧。</string>
     <string name="newer_out_of_reach">本应用无法提供较新的版本 %1$s，原因见下方。</string>
     <string name="newer_exists">有新版本的固件</string>
-    <string name="result_incomplete">有一个来源未能完成检查，因此结果不完整。</string>
+    <string name="result_incomplete">并非所有来源都完成了检查，因此结果不完整。</string>
     <string name="download_with_size">下载（%1$s）</string>
     <string name="download_url">下载链接</string>
     <string name="copy_url">复制链接</string>
@@ -40,19 +41,20 @@
     <string name="md5">MD5</string>
     <string name="copy_md5">复制 MD5</string>
     <string name="url_expired_recheck">复制的链接已过期，请重新复制</string>
-    <string name="url_valid_minutes_seconds">复制的链接有效期 %1$d 分 %2$02d 秒</string>
-    <string name="url_valid_seconds">复制的链接有效期 %1$d 秒</string>
+    <string name="url_valid_minutes_seconds">复制的链接剩余有效时间：%1$d 分 %2$02d 秒</string>
+    <string name="url_valid_seconds">复制的链接剩余有效时间：%1$d 秒</string>
     <string name="backend_newest">%1$s，可用的最新版本</string>
     <string name="backend_older">%1$s，较旧</string>
     <string name="backend_older_than_installed">%1$s，比已安装的版本旧</string>
     <string name="backend_same_version">%1$s，版本相同</string>
     <string name="backend_same_version_other_file">%1$s，版本相同，但文件不同</string>
     <string name="backend_not_comparable">%1$s，无法比较新旧</string>
+    <string name="backend_lists_unreadable">此来源中还有本应用无法读取的条目。</string>
     <string name="backend_label_danielspringer">danielspringer.at</string>
     <string name="backend_label_realme_ota">realme-ota</string>
     <string name="backend_error_about_build">%1$s：%2$s</string>
     <string name="backend_error_region_unreadable">无法读取此设备固件所属的区域，因此未查询此来源。</string>
-    <string name="backend_error_region_code_unreadable">无法读取此设备的区域或 NV ID，因此未查询此来源。</string>
+    <string name="backend_error_region_code_unreadable">无法读取此设备的区域或 OPPO 区域编号，因此未查询此来源。</string>
     <string name="backend_error_version_unreadable">无法读取此设备的 OTA 版本号，因此未查询此来源。</string>
     <string name="backend_error_model_unreadable">无法读取此设备的型号，因此未查询此来源。</string>
     <string name="backend_error_offline">无法连接到服务器。请检查网络连接后重试。</string>
@@ -71,7 +73,7 @@
     <string name="backend_error_other_region">OPPO 提供的版本属于其他区域，不适用于此设备。</string>
     <string name="backend_error_region_unconfirmed">OPPO 未说明所提供的版本属于哪个区域，因此应用不提供下载。</string>
     <string name="backend_error_gka_required">OPPO 仅通过设备自带的系统更新提供此版本。请前往系统设置检查更新。</string>
-    <string name="backend_error_no_link">OPPO 列出了版本，但没有提供下载链接。</string>
+    <string name="backend_error_no_link">OPPO 返回了版本信息，但没有提供下载链接。</string>
     <string name="backend_error_download_link_unverified">无法检查下载链接。%1$s</string>
     <string name="backend_error_antileech_rejected">OPPO 的下载服务器拒绝了此应用（代码 %1$s）。更新应用或许能解决此问题。</string>
     <string name="backend_error_package_gone">下载服务器上已没有此固件包。</string>
@@ -79,9 +81,9 @@
     <string name="backend_error_gate_trouble">下载服务器出现问题（代码 %1$s）。请稍后重试。</string>
     <string name="backend_error_wrong_size">下载链接指向的文件大小不符。</string>
     <string name="backend_error_wrong_checksum">下载链接指向的文件 MD5 不匹配。</string>
-    <string name="backend_error_model_not_in_catalog">目录中没有型号 %1$s。</string>
-    <string name="backend_error_other_regions_only">目录中的 %1$s 只有其他区域的版本（%2$s），没有此设备所属区域（%3$s）的版本。</string>
-    <string name="backend_error_us_carrier">目录中 %1$s 的北美版本（NA）只适用于非运营商版手机，而此设备未标明属于这类手机。</string>
+    <string name="backend_error_model_not_in_catalog">此来源没有收录型号 %1$s。</string>
+    <string name="backend_error_other_regions_only">此来源只收录了 %1$s 其他区域的版本（%2$s），没有此设备所属区域（%3$s）的版本。</string>
+    <string name="backend_error_us_carrier">此来源收录的 %1$s 北美版本只适用于非运营商版手机，但无法确认此设备是否为非运营商版。</string>
     <string name="list_separator">、</string>
     <string name="backend_error_other_model">此来源给出的 %1$s 不适用于此设备。</string>
     <string name="no_firmware_found">未找到可下载的固件</string>
@@ -140,7 +142,7 @@
 
     <string name="info_language">语言</string>
     <string name="info_check_for_updates">检查更新</string>
-    <string name="info_tap_to_check">点按从 GitHub 检查更新</string>
+    <string name="info_tap_to_check">点按即可在 GitHub 上检查新版本</string>
     <string name="info_up_to_date">已是最新版本</string>
     <string name="info_new_version_short">有新版本：%1$s</string>
     <string name="info_new_version_available">有新版本：%1$s</string>

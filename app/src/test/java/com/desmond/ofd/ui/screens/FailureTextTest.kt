@@ -3,6 +3,7 @@ package com.desmond.ofd.ui.screens
 import android.content.res.Configuration
 import android.content.res.Resources
 import com.desmond.ofd.R
+import com.desmond.ofd.backend.BuildVersion
 import com.desmond.ofd.backend.danielspringer.DanielspringerLookup
 import com.desmond.ofd.backend.realmeota.RealmeOtaProblem
 import com.desmond.ofd.device.SaleRegion
@@ -99,11 +100,25 @@ class FailureTextTest {
         }
     }
 
+    @Test fun north_america_has_a_name_instead_of_a_code_that_reads_like_not_available() {
+        val elsewhere = FailureReason.Danielspringer(DanielspringerLookup.OtherRegionsOnly(listOf(SaleRegion("EU"), SaleRegion("NA"))))
+        val notHere = FailureReason.Danielspringer(DanielspringerLookup.OtherRegionsOnly(listOf(SaleRegion("EU"))))
+        for ((language, name) in listOf("en" to "North America", "zh-Hans" to "北美", "zh-Hant" to "北美")) {
+            for (sentence in listOf(
+                text(elsewhere, language),
+                resources(language).failureText(BackendOutcome.Failure(notHere), DEVICE.copy(region = "NA")),
+            )) {
+                assertTrue(sentence, name in sentence)
+                assertFalse(sentence, Regex("\\bNA\\b").containsMatchIn(sentence))
+            }
+        }
+    }
+
     @Test fun a_build_that_cannot_be_delivered_is_named() {
         val gone = FailureReason.RealmeOta(RealmeOtaProblem.Link(LinkProblem.PackageGone))
         for (language in LANGUAGES) {
             val sentence = resources(language)
-                .failureText(BackendOutcome.Failure(gone, "CPH2797_17.0.1.200(EX01)"), DEVICE)
+                .failureText(BackendOutcome.Failure(gone, BuildVersion("CPH2797_17.0.1.200(EX01)")), DEVICE)
             assertTrue(sentence, sentence.startsWith("17.0.1.200(EX01)"))
             assertTrue(sentence, sentence.endsWith(text(gone, language)))
         }

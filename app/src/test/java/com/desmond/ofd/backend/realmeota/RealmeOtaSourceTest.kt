@@ -1,5 +1,6 @@
 package com.desmond.ofd.backend.realmeota
 
+import com.desmond.ofd.backend.BuildVersion
 import com.desmond.ofd.backend.realmeota.data.Component
 import com.desmond.ofd.backend.realmeota.data.ComponentPacket
 import com.desmond.ofd.backend.realmeota.data.OtaRequestParams
@@ -20,6 +21,9 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 
 class RealmeOtaSourceTest {
 
@@ -98,6 +102,39 @@ class RealmeOtaSourceTest {
         assertEquals(RealmeOtaLookup.Failed(timeout), lookup(PLK110, NO_PACKAGE, OtaResult.Failure(timeout)))
     }
 
+    @Test fun after_too_many_requests_oppo_is_left_alone_for_as_long_as_it_asks() {
+        for ((retryAfter, silence) in listOf(600L to 10.minutes, 30L to 30.seconds, null to 5.minutes, 86_400L to 1.hours)) {
+            val refusal = RealmeOtaProblem.Request(RequestTrouble.Http(429, retryAfter))
+            // It holds just as well if the first question was still answered.
+            for (answers in listOf(listOf(OtaResult.Failure(refusal)), listOf(NO_PACKAGE, OtaResult.Failure(refusal)))) {
+                var requests = 0
+                var clock = 1_800_000_000.seconds
+                val source = RealmeOtaSource(
+                    query = { answers.getOrElse(requests++) { OtaResult.Failure(RealmeOtaProblem.Refused(500, null)) } },
+                    now = { clock.inWholeMilliseconds },
+                )
+                fun ask() = runBlocking { source.latest(PLK110) }
+                assertEquals(RealmeOtaLookup.Failed(refusal), ask())
+                clock += silence - 1.seconds
+                val rest = RealmeOtaProblem.Request(RequestTrouble.Http(429, retryAfterSeconds = 1))
+                assertEquals("the refusal is repeated with the time that is left", RealmeOtaLookup.Failed(rest), ask())
+                assertEquals("requests within $silence", answers.size, requests)
+                clock += 1.seconds
+                assertEquals(RealmeOtaLookup.Failed(RealmeOtaProblem.Refused(500, null)), ask())
+                assertEquals("requests once $silence have passed", answers.size + 1, requests)
+            }
+        }
+    }
+
+    @Test fun no_other_answer_keeps_later_checks_from_asking() {
+        for (trouble in listOf(RequestTrouble.Http(403), RequestTrouble.Http(503, 120), RequestTrouble.Timeout, RequestTrouble.Offline)) {
+            var requests = 0
+            val source = RealmeOtaSource({ requests++; OtaResult.Failure(RealmeOtaProblem.Request(trouble)) })
+            repeat(2) { runBlocking { source.latest(PLK110) } }
+            assertEquals("$trouble", 2, requests)
+        }
+    }
+
     @Test fun does_not_ask_the_same_twice() {
         val baseline = PLK110.copy(otaVersion = "PLK110_11.A.00_0001_100000000000")
         assertEquals(RealmeOtaLookup.Failed(RealmeOtaProblem.NoPackage), lookup(baseline, NO_PACKAGE, package16()))
@@ -134,12 +171,12 @@ class RealmeOtaSourceTest {
         assertEquals(
             RealmeOtaLookup.Failed(
                 RealmeOtaProblem.Link(LinkProblem.WrongSize(observed = SIZE - 1, expected = SIZE)),
-                "PLK110_17.0.0.105(CN01)",
+                BUILD_17,
             ),
             lookup(PLK110, package17(), served = File(size = SIZE - 1)),
         )
         assertEquals(
-            RealmeOtaLookup.Failed(RealmeOtaProblem.Link(LinkProblem.ChecksumMismatch), "PLK110_17.0.0.105(CN01)"),
+            RealmeOtaLookup.Failed(RealmeOtaProblem.Link(LinkProblem.ChecksumMismatch), BUILD_17),
             lookup(PLK110, package17(), served = File(md5 = "00000000000000000000000000000000")),
         )
     }
@@ -154,7 +191,7 @@ class RealmeOtaSourceTest {
         val lookup = lookup(PLK110, package17(), package16(), brokenLinks = mapOf(MANUAL_LINK to 2404, AUTO_LINK to 2404))
 
         assertEquals(
-            RealmeOtaLookup.Failed(RealmeOtaProblem.Link(LinkProblem.PackageGone), "PLK110_17.0.0.105(CN01)"),
+            RealmeOtaLookup.Failed(RealmeOtaProblem.Link(LinkProblem.PackageGone), BUILD_17),
             lookup,
         )
         assertEquals(1, questions.size)
@@ -162,7 +199,7 @@ class RealmeOtaSourceTest {
 
     @Test fun a_build_that_needs_attestation_is_reported_and_not_replaced_by_an_older_one() {
         assertEquals(
-            RealmeOtaLookup.Failed(RealmeOtaProblem.AttestationRequired, "PLK110_17.0.0.105(CN01)"),
+            RealmeOtaLookup.Failed(RealmeOtaProblem.AttestationRequired, BUILD_17),
             lookup(PLK110, package17 { copy(gkaReq = 1) }, package16()),
         )
         assertEquals(1, questions.size)
@@ -170,7 +207,7 @@ class RealmeOtaSourceTest {
 
     @Test fun an_announced_build_without_a_package_is_reported_and_not_replaced_by_an_older_one() {
         assertEquals(
-            RealmeOtaLookup.Failed(RealmeOtaProblem.NoPackage, "PLK110_17.0.0.105(CN01)"),
+            RealmeOtaLookup.Failed(RealmeOtaProblem.NoPackage, BUILD_17),
             lookup(PLK110, package17 { copy(components = emptyList()) }, package16()),
         )
         assertEquals(1, questions.size)
@@ -193,7 +230,7 @@ class RealmeOtaSourceTest {
         )) {
             assertEquals(
                 "$manual, $auto",
-                RealmeOtaLookup.Failed(RealmeOtaProblem.Link(problem), "PLK110_17.0.0.105(CN01)"),
+                RealmeOtaLookup.Failed(RealmeOtaProblem.Link(problem), BUILD_17),
                 lookup(PLK110, package17(), brokenLinks = mapOf(MANUAL_LINK to manual, AUTO_LINK to auto)),
             )
         }
@@ -202,7 +239,7 @@ class RealmeOtaSourceTest {
     @Test fun a_build_without_a_display_name_is_reported_by_its_internal_one() {
         for (missing in listOf(null, "")) {
             assertEquals(
-                RealmeOtaLookup.Failed(RealmeOtaProblem.AttestationRequired, "PLK110_11.C.76_1760_202610051308"),
+                RealmeOtaLookup.Failed(RealmeOtaProblem.AttestationRequired, BUILD_17.copy(name = "PLK110_11.C.76_1760_202610051308")),
                 lookup(PLK110, package17 { copy(versionName = missing, gkaReq = 1) }),
             )
         }
@@ -213,7 +250,7 @@ class RealmeOtaSourceTest {
         val global = package17 { copy(versionName = "CPH2747_17.0.2.301(EX01)", nvId16 = "NVA7") }
 
         assertEquals(
-            RealmeOtaLookup.Failed(RealmeOtaProblem.OtherRegion("NVA7"), "CPH2747_17.0.2.301(EX01)"),
+            RealmeOtaLookup.Failed(RealmeOtaProblem.OtherRegion("NVA7"), BUILD_17.copy(name = "CPH2747_17.0.2.301(EX01)")),
             lookup(ONEPLUS_15_EU, global, package16()),
         )
         assertEquals(1, questions.size)
@@ -224,7 +261,7 @@ class RealmeOtaSourceTest {
         for (unclear in listOf(null, "", "NV", "EUEX")) {
             assertEquals(
                 "$unclear",
-                RealmeOtaLookup.Failed(RealmeOtaProblem.RegionUnconfirmed, "PLK110_17.0.0.105(CN01)"),
+                RealmeOtaLookup.Failed(RealmeOtaProblem.RegionUnconfirmed, BUILD_17),
                 lookup(PLK110, package17 { copy(nvId16 = unclear) }),
             )
         }
@@ -266,7 +303,7 @@ class RealmeOtaSourceTest {
         assertEquals(
             RealmeOtaLookup.Failed(
                 RealmeOtaProblem.UnexpectedAnswer("2 components instead of one"),
-                "PLK110_17.0.0.105(CN01)",
+                BUILD_17,
             ),
             lookup,
         )
@@ -318,7 +355,7 @@ class RealmeOtaSourceTest {
     private fun package16() = offer("PLK110_16.0.10.502(CN01)", "PLK110_11.A.75_0750_202609100021")
 
     private fun package17(change: OtaResponseDto.() -> OtaResponseDto = { this }) =
-        offer("PLK110_17.0.0.105(CN01)", "PLK110_11.C.76_1760_202610051308", change)
+        offer(BUILD_17.name, BUILD_17.otaVersion!!, change)
 
     private fun offer(
         versionName: String,
@@ -351,6 +388,7 @@ class RealmeOtaSourceTest {
         const val MANUAL_LINK = "https://component-ota-cn.allawntech.com/downloadCheck?tr=manual"
         const val AUTO_LINK = "https://component-ota-cn.allawntech.com/downloadCheck?tr=auto"
         val NO_PACKAGE = OtaResult.Failure(RealmeOtaProblem.NoPackage)
+        val BUILD_17 = BuildVersion("PLK110_17.0.0.105(CN01)", "PLK110_11.C.76_1760_202610051308")
 
         val PLK110 = DeviceSnapshot(
             productName = "PLK110", brand = Brand.OnePlus, model = "PLK110", manufacturer = "OnePlus",

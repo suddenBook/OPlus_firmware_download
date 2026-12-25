@@ -24,8 +24,8 @@ internal fun Resources.failureText(failure: BackendOutcome.Failure, device: Devi
         FailureReason.TookTooLong -> getString(R.string.backend_error_took_too_long)
         is FailureReason.Unexpected -> getString(R.string.backend_error_unexpected)
     }
-    val build = failure.offeredVersion ?: return text
-    return getString(R.string.backend_error_about_build, firmwareVersion(build), text)
+    val build = failure.offered ?: return text
+    return getString(R.string.backend_error_about_build, firmwareVersion(build.name), text)
 }
 
 private fun Resources.realmeOtaText(problem: RealmeOtaProblem): String = when (problem) {
@@ -56,13 +56,17 @@ private fun Resources.danielspringerText(problem: DanielspringerLookup.Failed, d
         is DanielspringerLookup.OtherRegionsOnly -> getString(
             R.string.backend_error_other_regions_only,
             device.modelCode,
-            problem.regions.joinToString(getString(R.string.list_separator)) { it.code },
-            device.region,
+            problem.regions.joinToString(getString(R.string.list_separator)) { regionName(it.code) },
+            regionName(device.region),
         )
         is DanielspringerLookup.RequestFailed -> troubleText(problem.trouble)
         is DanielspringerLookup.UnreadableAnswer -> getString(R.string.backend_error_unreadable_answer)
         is DanielspringerLookup.LinkUnverified -> linkText(problem.problem)
     }
+
+/** The code of a region says enough, except the one of North America, which reads like "not available". */
+internal fun Resources.regionName(code: String): String =
+    if (code == "NA") getString(R.string.region_north_america) else code
 
 internal fun Resources.linkText(problem: LinkProblem): String = when (problem) {
     is LinkProblem.Request ->
@@ -92,7 +96,8 @@ internal fun Resources.troubleText(trouble: RequestTrouble): String = when (trou
 
 /**
  * How long to leave a server alone that has refused: as long as it asks for, but at least 5 minutes
- * and at most an hour. For that time the app itself does not ask danielspringer.at again, whatever the network.
+ * and at most an hour. The app itself remembers the refusals of danielspringer.at and the 429 of OPPO's
+ * update server and does not ask again, whatever the network.
  */
 private fun waitInMinutes(refusal: RequestTrouble.Http): String =
     ((refusal.retryAfterSeconds ?: 0) + 59).div(60).coerceIn(5, 60).toString()

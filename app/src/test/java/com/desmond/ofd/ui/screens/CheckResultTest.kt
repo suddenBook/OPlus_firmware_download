@@ -2,6 +2,7 @@ package com.desmond.ofd.ui.screens
 
 import com.desmond.ofd.R
 import com.desmond.ofd.backend.BackendId
+import com.desmond.ofd.backend.BuildVersion
 import com.desmond.ofd.backend.VersionRelation
 import com.desmond.ofd.backend.danielspringer.DanielspringerLookup
 import com.desmond.ofd.backend.realmeota.RealmeOtaProblem
@@ -49,7 +50,61 @@ class CheckResultTest {
         }
     }
 
-    @Test fun an_installed_build_without_a_comparable_name_is_recognised_only_if_it_is_offered_itself() {
+    @Test fun a_name_without_a_version_is_compared_by_the_number_in_the_ota_version() {
+        val android13 = phone("RMX3363_11_F.12", otaVersion = "RMX3363_11.F.12_2120_202311081530")
+        val android14 = phone("RMX3363_14.0.0.600(EX01)", otaVersion = "RMX3363_11.H.20_3200_202404081530")
+        val older = build("RMX3363_11_F.08", otaVersion = "RMX3363_11.F.08_2080_202306151212")
+        val newer = build("RMX3363_14.0.0.600(EX01)", otaVersion = "RMX3363_11.H.20_3200_202404081530")
+        // OPPO's answer can lack the display version. Then the build goes by its OTA version.
+        val nameless = build("RMX3363_11.F.12_2120_202311081530", otaVersion = "RMX3363_11.F.12_2120_202311081530")
+        for ((phone, offered, relation) in listOf(
+            Triple(android13, older, VersionRelation.OLDER), Triple(android14, older, VersionRelation.OLDER),
+            Triple(android13, newer, VersionRelation.NEWER), Triple(android13, nameless, VersionRelation.SAME),
+            Triple(android13, older.copy(realOtaVersion = null), VersionRelation.UNKNOWN),
+        )) {
+            val result = result(phone, realmeOta = offered, danielspringer = NOTHING)
+            assertEquals("$offered on ${phone.displayId}", relation, result.relation)
+            assertEquals("$offered on ${phone.displayId}", offered.takeIf { relation != VersionRelation.OLDER }, result.offer)
+            if (relation == VersionRelation.OLDER) {
+                assertEquals(R.string.backend_older_than_installed, result.rowLabel(BackendId.REALME_OTA))
+            }
+        }
+    }
+
+    @Test fun a_newer_build_without_a_display_version_is_not_hidden_by_an_older_one_that_has_one() {
+        val newer = build("CPH2797_11.C.43_1430_202612060058", otaVersion = "CPH2797_11.C.43_1430_202612060058")
+        val older = build("CPH2797_17.0.0.100(EX01)", otaVersion = "CPH2797_11.A.34_1340_202610181151")
+        val result = result(FIND_X9_EU, realmeOta = newer, danielspringer = older)
+        assertEquals(newer, result.offer)
+        assertEquals(VersionRelation.NEWER, result.relation)
+        assertEquals(R.string.backend_newest, result.rowLabel(BackendId.REALME_OTA))
+        assertEquals(R.string.backend_older, result.rowLabel(BackendId.DANIELSPRINGER))
+    }
+
+    @Test fun a_build_that_is_newer_than_the_installed_one_wins_also_if_it_cannot_be_compared_with_the_other() {
+        val nameless = "CPH2797_11.C.43_1430_202612060058"
+        val older = build("CPH2797_17.0.0.100(EX01)", otaVersion = null)
+        val delivered = result(FIND_X9_EU, build(nameless, otaVersion = nameless), older)
+        assertEquals(nameless, delivered.offer?.versionName)
+
+        val gone = FailureReason.RealmeOta(RealmeOtaProblem.Link(LinkProblem.PackageGone))
+        val listed = DanielspringerLookup.LinkUnverified(LinkProblem.PackageGone, older.version)
+        val outOfReach = result(
+            FIND_X9_EU, BackendOutcome.Failure(gone, BuildVersion(nameless, nameless)),
+            BackendOutcome.Failure(FailureReason.Danielspringer(listed), older.version),
+        )
+        assertEquals(nameless, outOfReach.outOfReach)
+    }
+
+    @Test fun of_two_names_for_one_build_the_readable_one_is_shown() {
+        val otaVersion = "CPH2797_11.C.43_1430_202612060058"
+        val named = build("CPH2797_17.0.2.300(EX01)", otaVersion = otaVersion)
+        val result = result(FIND_X9_EU, realmeOta = build(otaVersion, otaVersion = otaVersion), danielspringer = named)
+        assertEquals(named, result.offer)
+        assertEquals(R.string.backend_same_version, result.rowLabel(BackendId.REALME_OTA))
+    }
+
+    @Test fun an_installed_build_without_a_comparable_name_or_ota_version_is_recognised_only_if_it_is_offered_itself() {
         val phone = phone("NE2213_11_C.26")
         assertEquals(VersionRelation.SAME, result(phone, build("NE2213_11_C.26"), NOTHING).relation)
         assertEquals(VersionRelation.UNKNOWN, result(phone, build("NE2213_11_C.28"), NOTHING).relation)
@@ -100,16 +155,28 @@ class CheckResultTest {
             Case("CPH2797_17.0.0.100(EX01)", "CPH2797_17.0.2.300(EX01)", RealmeOtaProblem.RegionUnconfirmed, false),
             Case("CPH2797_17.0.0.100(EX01)", "CPH2797_17.0.2.300(EX01)", RealmeOtaProblem.NoPackage, false),
         )) {
-            val failure = BackendOutcome.Failure(FailureReason.RealmeOta(problem), named)
+            val failure = BackendOutcome.Failure(FailureReason.RealmeOta(problem), BuildVersion(named))
             val result = result(phone, realmeOta = failure, danielspringer = build(winner))
             assertEquals("$winner, but $named: $problem", named.takeIf { isMissed }, result.outOfReach)
+        }
+    }
+
+    @Test fun a_build_out_of_reach_is_compared_by_its_ota_version_if_the_names_do_not_help() {
+        val phone = phone("RMX3363_11_F.12", otaVersion = "RMX3363_11.F.12_2120_202311081530")
+        val gone = FailureReason.RealmeOta(RealmeOtaProblem.Link(LinkProblem.PackageGone))
+        for ((named, outOfReach) in listOf(
+            BuildVersion("RMX3363_14.0.0.600(EX01)", "RMX3363_11.H.20_3200_202404081530") to "RMX3363_14.0.0.600(EX01)",
+            BuildVersion("RMX3363_11_F.08", "RMX3363_11.F.08_2080_202306151212") to null,
+        )) {
+            assertEquals("$named", outOfReach, result(phone, BackendOutcome.Failure(gone, named), NOTHING).outOfReach)
         }
     }
 
     @Test fun without_any_offer_the_newest_build_that_a_source_names_counts_if_it_is_newer_than_the_installed_one() {
         val phone = phone("CPH2797_17.0.1.200(EX01)")
         fun failing(named: String?) = BackendOutcome.Failure(
-            FailureReason.Danielspringer(DanielspringerLookup.LinkUnverified(LinkProblem.PackageGone, named.orEmpty())), named,
+            FailureReason.Danielspringer(DanielspringerLookup.LinkUnverified(LinkProblem.PackageGone, BuildVersion(named.orEmpty()))),
+            named?.let { BuildVersion(it) },
         )
         for ((first, second, outOfReach) in listOf(
             Triple("CPH2797_17.0.2.300(EX01)", null, "CPH2797_17.0.2.300(EX01)"),
@@ -131,7 +198,7 @@ class CheckResultTest {
             RealmeOtaProblem.Link(LinkProblem.GateError("503")),
         ).map { FailureReason.RealmeOta(it) } + listOf(
             DanielspringerLookup.RegionUnreadable, DanielspringerLookup.RequestFailed(RequestTrouble.Http(429)),
-            DanielspringerLookup.UnreadableAnswer(""), DanielspringerLookup.LinkUnverified(request, ""),
+            DanielspringerLookup.UnreadableAnswer(""), DanielspringerLookup.LinkUnverified(request, BuildVersion("")),
         ).map { FailureReason.Danielspringer(it) } +
             listOf(FailureReason.ModelUnreadable, FailureReason.TookTooLong, FailureReason.Unexpected(""))
         val settled = listOf(
@@ -140,7 +207,7 @@ class CheckResultTest {
             RealmeOtaProblem.Link(LinkProblem.GateError("401")),
         ).map { FailureReason.RealmeOta(it) } + listOf(
             DanielspringerLookup.ModelNotListed, DanielspringerLookup.OtherRegionsOnly(listOf(SaleRegion("TW"))),
-            DanielspringerLookup.LinkUnverified(LinkProblem.ChecksumMismatch, ""),
+            DanielspringerLookup.LinkUnverified(LinkProblem.ChecksumMismatch, BuildVersion("")),
         ).map { FailureReason.Danielspringer(it) } + FailureReason.OtherModel("")
 
         val phone = phone("CPH2797_17.0.1.200(EX01)")
@@ -183,14 +250,15 @@ class CheckResultTest {
     private fun result(phone: DeviceSnapshot, realmeOta: BackendOutcome, danielspringer: BackendOutcome) =
         checkResult(phone, checkedAt = 0, realmeOta, danielspringer)
 
-    private fun build(versionName: String, md5: String? = null) = BackendOutcome.Success(
+    private fun build(versionName: String, md5: String? = null, otaVersion: String? = null) = BackendOutcome.Success(
         versionName, FirmwareSource.Direct("https://example.org/a.zip"), "https://example.org/a.zip", 8949830242L, md5,
+        realOtaVersion = otaVersion,
     )
 
-    private fun phone(displayId: String) = DeviceSnapshot(
+    private fun phone(displayId: String, otaVersion: String? = null) = DeviceSnapshot(
         productName = "${displayId.substringBefore('_')}EEA", brand = Brand.OPPO,
         model = displayId.substringBefore('_'), manufacturer = "OPPO",
-        androidRelease = "17", sdkInt = 37, displayId = displayId,
+        androidRelease = "17", sdkInt = 37, otaVersion = otaVersion, displayId = displayId,
     )
 
     private companion object {

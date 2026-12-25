@@ -20,13 +20,13 @@ enum class BackendId {
 fun isForModel(versionName: String, modelCode: String): Boolean = versionName.startsWith("${modelCode}_")
 
 /**
- * Choose the winning backend from [candidates] — pairs of backend and the version it reported,
+ * Choose the winning backend from [candidates] — pairs of backend and the build it reported,
  * given in precedence order. Newest version wins; a tie falls to the earlier entry.
  *
  * The tiebreak does real work rather than being a formality: both sources often report the same
  * version, and then precedence is what decides.
  */
-fun pickWinner(candidates: List<Pair<BackendId, String>>): BackendId? {
+fun pickWinner(candidates: List<Pair<BackendId, BuildVersion>>): BackendId? {
     if (candidates.isEmpty()) return null
     return candidates
         .sortedBy { it.first.ordinal }

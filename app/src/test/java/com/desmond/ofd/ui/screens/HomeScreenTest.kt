@@ -107,6 +107,14 @@ class HomeScreenTest {
         compose.onNodeWithText("Region: EU").assertExists()
     }
 
+    @Test fun north_america_is_not_shown_as_not_available() {
+        ShadowSystemProperties.override("ro.vendor.oplus.regionmark", "US")
+        ShadowSystemProperties.override("ro.build.oplus_nv_id", "10100001")
+        val vm = HomeViewModel(app, SavedStateHandle())
+        compose.setContent { MaterialTheme { HomeScreen(vm = vm) } }
+        compose.onNodeWithText("Region: North America").assertExists()
+    }
+
     /** Turns a screen reader on. Returns what it has been given to say about cards that appeared. */
     private fun speech(): () -> List<String> {
         val manager = shadowOf(app.getSystemService(AccessibilityManager::class.java))
